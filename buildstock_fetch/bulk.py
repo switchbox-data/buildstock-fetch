@@ -291,8 +291,7 @@ def puma_by_bldg_id(release: ReleaseKey, state: str) -> dict[int, str | None]:
     if not partition.exists():
         return {}
     frame = (
-        pl
-        .scan_parquet(str(partition / "*.parquet"), hive_partitioning=False)
+        pl.scan_parquet(str(partition / "*.parquet"), hive_partitioning=False)
         .select("bldg_id", "puma")
         .unique()
         .collect()
