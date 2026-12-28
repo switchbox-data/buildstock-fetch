@@ -1,16 +1,20 @@
+import asyncio
 import concurrent.futures
 import gc
 import json
 import os
 import shutil
 import tempfile
+import threading
 import traceback
+import warnings
 import zipfile
+from collections.abc import Collection, Coroutine
 from dataclasses import dataclass
 from datetime import timedelta
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import boto3
 import polars as pl
@@ -22,20 +26,26 @@ from botocore import UNSIGNED
 from botocore.config import Config
 from rich.console import Console
 from rich.progress import (
-    BarColumn,
-    DownloadColumn,
     Progress,
-    SpinnerColumn,
     TaskID,
-    TaskProgressColumn,
-    TextColumn,
-    TimeRemainingColumn,
-    TransferSpeedColumn,
 )
 
-from buildstock_fetch.types import ReleaseYear, ResCom, Weather
+from buildstock_fetch.types import (
+    FileType,
+    ReleaseKey,
+    ReleaseYear,
+    ResCom,
+    UpgradeID,
+    USStateCode,
+    Weather,
+    is_valid_file_type,
+    is_valid_release_key,
+    is_valid_state_code,
+    normalize_upgrade_id,
+)
 
 from .building import BuildingID
+from .building_ import Building, UnavailableFileTypeError
 from .constants import (
     LOAD_CURVE_COLUMN_AGGREGATION,
     METADATA_DIR,
@@ -50,8 +60,10 @@ from .exception import (
     NoWeatherFileError,
     UnknownAggregationFunctionError,
 )
+from .main_new import DEFAULT_MAX_TASKS, download_and_process_all, list_buildings
+from .releases import RELEASES
 
-# from buildstock_fetch.main_cli import _get_all_available_releases
+T = TypeVar("T")
 
 
 @dataclass
@@ -1847,206 +1859,185 @@ def _print_download_summary(downloaded_paths: list[Path], failed_downloads: list
 
 
 def fetch_bldg_data(
-    bldg_ids: list[BuildingID],
-    file_type: tuple[str, ...],
-    output_dir: Path,
-    max_workers: int = 5,
+    bldg_ids: Collection[BuildingID | Building],
+    file_type: Collection[str],
+    output_dir: Path | str,
+    max_workers: int | None = None,
     weather_states: list[str] | None = None,
+    *,
+    max_tasks: int | None = None,
+    max_connections: int | None = None,
+    max_processing_tasks: int | None = None,
 ) -> tuple[list[Path], list[str]]:
-    """Download building data for a given list of building ids
+    """Download data for a list of buildings.
 
-    Downloads the data for the given building ids and returns list of paths to the downloaded files.
+    This is the one way to download. The `bsf` command collects its inputs and calls this
+    function, so both give the same files for the same request. It can be called from a
+    notebook, where an event loop is already running.
 
     Args:
-        bldg_ids: A list of BuildingID objects to download data for.
+        bldg_ids: The buildings to download, as `BuildingID` objects (what `fetch_bldg_ids`
+            returns) or `Building` objects. They may span several states, upgrades and releases.
+        file_type: The file types to download for each building, for example
+            `("metadata", "load_curve_hourly")`. One of `metadata`, `load_curve_15min`,
+            `load_curve_hourly`, `load_curve_daily`, `load_curve_monthly`, `load_curve_annual`,
+            `hpxml`, `schedule`, `weather` and `trip_schedules`. A single name is accepted too.
+        output_dir: Folder to write to. Files go under
+            `<release>/<file type>/state=<state>/upgrade=<upgrade>/`.
+        max_workers: The older name for `max_tasks`. Pass one or the other.
+        weather_states: No longer needed, and ignored. Weather files are downloaded for every
+            state the release has them for.
+        max_tasks: How many files to download at the same time. Defaults to 15.
+        max_connections: How many HTTP connections to keep open. Defaults to `max_tasks`.
+        max_processing_tasks: How many downloaded files to process at the same time.
+            Defaults to the number of CPUs.
 
     Returns:
-        A list of paths to the downloaded files.
+        Two lists. The first holds the path of every file written. The second holds the
+        path of every file that was attempted and could not be written; the reason for each
+        is logged. A failed download does not raise.
+
+        Weather files and trip schedules exist for a few states only. Where a release does
+        not have them for a state, nothing is attempted: a warning is logged, and the
+        file is in neither list.
+
+    Raises:
+        ValueError: If a file type is not one of those above or the release does not offer
+            it, if a `BuildingID` names a building that is not in its release and state, or
+            if `max_workers` and `max_tasks` are both given and differ.
     """
-    file_type_obj = _parse_requested_file_type(file_type)
-    console = Console()
-
-    # Initialize weather_states to empty list if None
-    if weather_states is None:
-        weather_states = []
-
-    downloaded_paths: list[Path] = []
-    failed_downloads: list[str] = []
-
-    # Calculate total files to download
-    total_files = 0
-    if file_type_obj.metadata:
-        unique_metadata_urls = _resolve_unique_metadata_urls(bldg_ids)
-        total_files += len(unique_metadata_urls)  # Add metadata file
-    if file_type_obj.load_curve_15min:
-        total_files += len(bldg_ids)  # Add 15-minute load curve files
-    if file_type_obj.load_curve_hourly:
-        total_files += len(bldg_ids)  # Add hourly load curve files
-    if file_type_obj.load_curve_daily:
-        total_files += len(bldg_ids)  # Add daily load curve files
-    if file_type_obj.load_curve_monthly:
-        total_files += len(bldg_ids)  # Add monthly load curve files
-    if file_type_obj.load_curve_annual:
-        total_files += len(bldg_ids)  # Add annual load curve files
-    if file_type_obj.weather:
-        available_bldg_ids = [bldg_id for bldg_id in bldg_ids if bldg_id.state in weather_states]
-        total_files += len(available_bldg_ids) * len(weather_states)  # Add weather map files
-
-    console.print(f"\n[bold blue]Starting download of {total_files} files...[/bold blue]")
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        TextColumn("•"),
-        DownloadColumn(),
-        TextColumn("•"),
-        TransferSpeedColumn(),
-        TextColumn("•"),
-        TimeRemainingColumn(),
-        console=console,
-        transient=False,
-    ) as progress:
-        _execute_downloads(
-            file_type_obj,
-            bldg_ids,
-            output_dir,
-            max_workers,
-            progress,
-            downloaded_paths,
-            failed_downloads,
-            console,
-            weather_states,
+    file_types = _parse_file_types(file_type)
+    if max_workers is not None and max_tasks is not None and max_workers != max_tasks:
+        msg = f"max_workers ({max_workers}) is the older name for max_tasks ({max_tasks}): pass only one of them"
+        raise ValueError(msg)
+    if weather_states is not None:
+        warnings.warn(
+            "weather_states is no longer needed and is ignored: weather files are downloaded"
+            " for every state the release has them for",
+            DeprecationWarning,
+            stacklevel=2,
         )
 
-        # TODO: add EV related files
-        # TODO: Write a function for downloading EV related files from SB's s3 bucket.
-        # It should dynamically build the download url based on the release_name + state combo.
-        # Make sure to follow the directory structure for downloading the files.
-        if file_type_obj.trip_schedules:
-            _download_trip_schedules_data(bldg_ids, output_dir, downloaded_paths)
+    buildings = _to_buildings(bldg_ids)
+    checked_releases: set[ReleaseKey] = set()
+    for building in buildings:
+        if building.release in checked_releases:
+            continue
+        checked_releases.add(building.release)
+        not_offered = sorted(file_types - RELEASES[building.release].file_types)
+        if not_offered:
+            raise UnavailableFileTypeError(building, not_offered[0])
+    if not buildings:
+        return [], []
 
-    _print_download_summary(downloaded_paths, failed_downloads, console)
-
-    return downloaded_paths, failed_downloads
-
-
-def _execute_downloads(
-    file_type_obj: RequestedFileTypes,
-    bldg_ids: list[BuildingID],
-    output_dir: Path,
-    max_workers: int,
-    progress: Progress,
-    downloaded_paths: list[Path],
-    failed_downloads: list[str],
-    console: Console,
-    weather_states: list[str] | None = None,
-) -> None:
-    """Execute all requested downloads based on file type configuration."""
-    # Initialize weather_states to empty list if None
-    if weather_states is None:
-        weather_states = []
-
-    # Download building data if requested.
-    if file_type_obj.hpxml or file_type_obj.schedule:
-        _download_building_data_parallel(
-            bldg_ids, file_type_obj, output_dir, max_workers, progress, downloaded_paths, failed_downloads, console
+    result = _run(
+        download_and_process_all(
+            Path(output_dir),
+            buildings,
+            file_types,
+            max_tasks=max_tasks or max_workers or DEFAULT_MAX_TASKS,
+            max_connections=max_connections,
+            max_processing_tasks=max_processing_tasks,
         )
-
-    # Get metadata if requested. Only one building is needed to get the metadata.
-    if file_type_obj.metadata:
-        _download_metadata(bldg_ids, output_dir, progress, downloaded_paths, failed_downloads, console)
-
-    # Get 15 min load profile timeseries if requested.
-    if file_type_obj.load_curve_15min:
-        _download_15min_load_curves_parallel(
-            bldg_ids, output_dir, max_workers, progress, downloaded_paths, failed_downloads, console
-        )
-
-    if file_type_obj.load_curve_hourly:
-        aggregate_time_step = "hourly"
-        _download_aggregate_load_curves_parallel(
-            bldg_ids,
-            output_dir,
-            aggregate_time_step,
-            max_workers,
-            progress,
-            downloaded_paths,
-            failed_downloads,
-            console,
-        )
-
-    if file_type_obj.load_curve_daily:
-        aggregate_time_step = "daily"
-        _download_aggregate_load_curves_parallel(
-            bldg_ids,
-            output_dir,
-            aggregate_time_step,
-            max_workers,
-            progress,
-            downloaded_paths,
-            failed_downloads,
-            console,
-        )
-
-    if file_type_obj.load_curve_monthly:
-        aggregate_time_step = "monthly"
-        _download_aggregate_load_curves_parallel(
-            bldg_ids,
-            output_dir,
-            aggregate_time_step,
-            max_workers,
-            progress,
-            downloaded_paths,
-            failed_downloads,
-            console,
-        )
-
-    # Get annual load curve if requested.
-    if file_type_obj.load_curve_annual:
-        _download_annual_load_curves_parallel(
-            bldg_ids, output_dir, max_workers, progress, downloaded_paths, failed_downloads, console
-        )
-        # Process annual load curve files to filter columns
-        _process_annual_load_curve_results(downloaded_paths)
-
-    # Get weather files if requested.
-    if file_type_obj.weather:
-        _download_weather_files_parallel(
-            bldg_ids, output_dir, max_workers, progress, downloaded_paths, failed_downloads, console, weather_states
-        )
+    )
+    return result.paths, [str(failure.path) for failure in result.failed]
 
 
-if __name__ == "__main__":  # pragma: no cover
-    bldg_ids = [
-        BuildingID(
-            bldg_id=19713,
-            release_year="2024",
-            res_com="comstock",
-            weather="amy2018",
-            upgrade_id="0",
-            release_number="2",
-        ),
-        BuildingID(
-            bldg_id=658,
-            release_year="2024",
-            res_com="comstock",
-            weather="amy2018",
-            upgrade_id="0",
-            release_number="2",
-        ),
-        BuildingID(
-            bldg_id=659,
-            release_year="2024",
-            res_com="comstock",
-            weather="amy2018",
-            upgrade_id="0",
-            release_number="2",
-        ),
-    ]
-    file_type = ("metadata",)
-    output_dir = Path("data")
+def _parse_file_types(file_type: Collection[str]) -> set[FileType]:
+    names = [file_type] if isinstance(file_type, str) else list(file_type)
+    file_types: set[FileType] = set()
+    for name in names:
+        if not is_valid_file_type(name):
+            msg = f"Unknown file type: {name!r}"
+            raise ValueError(msg)
+        file_types.add(name)
+    return file_types
 
-    downloaded_paths, failed_downloads = fetch_bldg_data(bldg_ids, file_type, output_dir)
-    print(downloaded_paths)
-    print(failed_downloads)
+
+def _to_buildings(bldg_ids: Collection[BuildingID | Building]) -> list[Building]:
+    """Turn the older `BuildingID` objects into the `Building` objects the downloader takes.
+
+    A `Building` carries its county, which a `BuildingID` does not, and some ComStock
+    releases store their files by county. The counties are read once per release, state
+    and upgrade, not once per building. In those releases one building ID can sit in
+    several counties; it becomes one `Building` per county, as in the `bsf` command.
+    """
+    buildings: list[Building] = []
+    unknown: list[BuildingID] = []
+    known: dict[tuple[ReleaseKey, USStateCode, UpgradeID], dict[int, list[Building]]] = {}
+    for bldg_id in bldg_ids:
+        if isinstance(bldg_id, Building):
+            buildings.append(bldg_id)
+            continue
+        release = bldg_id.get_release_name()
+        if not is_valid_release_key(release):
+            raise InvalidReleaseNameError(release)
+        if not is_valid_state_code(bldg_id.state):
+            msg = f"Unknown state: {bldg_id.state!r}"
+            raise ValueError(msg)
+        key = (release, bldg_id.state, normalize_upgrade_id(bldg_id.upgrade_id))
+        if key not in known:
+            known[key] = {}
+            for building in list_buildings(*key):
+                known[key].setdefault(building.id, []).append(building)
+        if bldg_id.bldg_id in known[key]:
+            buildings.extend(known[key][bldg_id.bldg_id])
+        else:
+            unknown.append(bldg_id)
+    if unknown:
+        examples = ", ".join(f"{_.bldg_id} ({_.get_release_name()}, {_.state})" for _ in unknown[:10])
+        msg = f"{len(unknown)} building(s) are not in their release and state: {examples}"
+        raise ValueError(msg)
+    return list(dict.fromkeys(buildings))
+
+
+def _run(coroutine: Coroutine[Any, Any, T]) -> T:
+    """Run the async downloader to completion from ordinary, non-async code."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coroutine)
+    # An event loop is already running in this thread, as in a Jupyter notebook, and
+    # asyncio.run refuses to start a second one there. A new thread has none.
+    return _run_in_new_thread(coroutine)
+
+
+def _run_in_new_thread(coroutine: Coroutine[Any, Any, T]) -> T:
+    values: list[T] = []
+    errors: list[BaseException] = []
+    started = threading.Event()
+    finished = threading.Event()
+    loop: asyncio.AbstractEventLoop | None = None
+    task: asyncio.Task[Any] | None = None
+
+    async def main() -> T:
+        nonlocal loop, task
+        loop, task = asyncio.get_running_loop(), asyncio.current_task()
+        started.set()
+        return await coroutine
+
+    def target() -> None:
+        try:
+            values.append(asyncio.run(main()))
+        except BaseException as error:
+            # Handed to the calling thread, which raises it.
+            errors.append(error)
+        finally:
+            finished.set()
+
+    threading.Thread(target=target, name="buildstock-fetch-download", daemon=True).start()
+    # Wait on an event, not on Thread.join: on Python 3.12, once a KeyboardInterrupt has
+    # interrupted a join, later joins return at once although the thread is still running.
+    try:
+        # Wait in short steps, so that interrupting the notebook cell reaches this thread promptly.
+        while not finished.wait(0.1):
+            pass
+    except KeyboardInterrupt:
+        # Stop the download too, and wait until it has stopped. Otherwise it would carry on in the background.
+        if started.wait(5) and loop is not None and task is not None:
+            loop.call_soon_threadsafe(task.cancel)
+        finished.wait()
+        raise
+    if errors:
+        raise errors[0]
+    return values[0]
