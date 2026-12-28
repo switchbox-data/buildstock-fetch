@@ -2,10 +2,13 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Iterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from itertools import groupby
+from pathlib import Path
 from typing import TypeVar, cast, final
 
 import aiofiles
+import tenacity
 from aiofiles.threadpool.binary import AsyncBufferedReader
 from httpx import AsyncClient
 from rich.console import Group
@@ -23,6 +26,48 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 from useful_types import SupportsRichComparisonT
+
+from .types import FileType
+
+
+@dataclass(frozen=True)
+class FailedDownload:
+    """A file that a download tried to write and could not."""
+
+    file_type: FileType
+    path: Path
+    """Where the file would have been written."""
+    reason: str
+
+
+@dataclass
+class DownloadResult:
+    """What a download wrote, and what it tried to write and could not.
+
+    A file that a release does not have at all for a state (weather and trip schedules exist
+    for a few states only) is neither: nothing is attempted, and a warning is logged instead.
+    """
+
+    paths: list[Path] = field(default_factory=list)
+    failed: list[FailedDownload] = field(default_factory=list)
+
+    def extend(self, *others: "DownloadResult") -> None:
+        for other in others:
+            self.paths.extend(other.paths)
+            self.failed.extend(other.failed)
+
+    def without_duplicates(self) -> "DownloadResult":
+        """The same result with each path and failure listed once, in the order first seen."""
+        return DownloadResult(list(dict.fromkeys(self.paths)), list(dict.fromkeys(self.failed)))
+
+
+def describe_error(error: BaseException) -> str:
+    """One line saying what went wrong, naming the last error behind an exhausted retry."""
+    if isinstance(error, tenacity.RetryError):
+        cause = error.last_attempt.exception()
+        if cause is not None:
+            error = cause
+    return f"{type(error).__name__}: {error}"
 
 
 @final

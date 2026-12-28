@@ -15,7 +15,14 @@ from httpx import AsyncClient
 
 from .building_ import Building
 from .constants import LOAD_CURVE_COLUMN_AGGREGATION, OEDI_WEB_URL
-from .shared import DownloadAndProcessProgress, download, estimate_download_size
+from .shared import (
+    DownloadAndProcessProgress,
+    DownloadResult,
+    FailedDownload,
+    describe_error,
+    download,
+    estimate_download_size,
+)
 from .types import ReleaseKey
 
 AGGREGATION_RULES_CACHE: dict[ReleaseKey, list[pl.Expr]] = {}
@@ -41,11 +48,11 @@ async def download_and_process_load_curves_batch(
     buildings: Sequence[Building],
     semaphore: asyncio.Semaphore | None,
     processing_semaphore: asyncio.Semaphore | None,
-) -> list[Path]:
+) -> DownloadResult:
     semaphore = semaphore or asyncio.Semaphore(200)
     processing_semaphore = processing_semaphore or asyncio.Semaphore(1)
     if not buildings:
-        return []
+        return DownloadResult()
     sample_size = min(len(buildings), 100)
     sample_download_size = await estimate_download_size(
         client,
@@ -59,6 +66,7 @@ async def download_and_process_load_curves_batch(
         estimated_download_size, len(buildings), "Downloading and processing load curves"
     )
 
+    result = DownloadResult()
     with progress.live():
         tasks = [
             _download_and_process_load_curves_for_building_logged(
@@ -66,7 +74,7 @@ async def download_and_process_load_curves_batch(
             )
             for building in buildings
         ]
-        result = [path for nested in await asyncio.gather(*tasks) for path in nested]
+        result.extend(*await asyncio.gather(*tasks))
 
     return result
 
@@ -82,14 +90,20 @@ async def _download_and_process_load_curves_for_building_logged(
     progress: DownloadAndProcessProgress,
     semaphore: asyncio.Semaphore,
     processing_semaphore: asyncio.Semaphore,
-) -> list[Path]:
+) -> DownloadResult:
     try:
         result = await _download_and_process_load_curves_for_building(
             target_folder, client, curves, building, progress, semaphore, processing_semaphore
         )
     except Exception as e:
         logging.getLogger(__name__).error("Error while processing building %s: %s", building, e)  # noqa: TRY400
-        return []
+        reason = describe_error(e)
+        return DownloadResult(
+            failed=[
+                FailedDownload(curve, target_folder / building.file_path(curve), reason)
+                for curve in sorted(set(curves))
+            ]
+        )
     else:
         return result
 
@@ -108,8 +122,9 @@ async def _download_and_process_load_curves_for_building(
     progress: DownloadAndProcessProgress,
     semaphore: asyncio.Semaphore,
     processing_semaphore: asyncio.Semaphore,
-) -> list[Path]:
+) -> DownloadResult:
     url = urljoin(OEDI_WEB_URL, building.load_curve_15min_path)
+    aggregates = sorted(set(curves))
     async with semaphore, download(client, url, progress) as f:
         file_path = Path(cast(str, f.name))
 
@@ -117,14 +132,28 @@ async def _download_and_process_load_curves_for_building(
             asyncio.create_task(
                 _async_process_load_curve_aggregate(target_folder, file_path, aggregate, building, processing_semaphore)
             )
-            for aggregate in set(curves)
+            for aggregate in aggregates
         ]
         for task in tasks:
             progress.on_processing_started()
             task.add_done_callback(lambda _: progress.on_processing_finished())
-        result = await asyncio.gather(*tasks, return_exceptions=False)
+        # Wait for every curve even if one fails: the others are still written from the same
+        # download, and the downloaded file must stay until all of them have read it.
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         progress.on_building_finished()
-        return result
+
+    result = DownloadResult()
+    for aggregate, outcome in zip(aggregates, outcomes, strict=True):
+        if isinstance(outcome, BaseException):
+            logging.getLogger(__name__).error(
+                "Error while processing %s for building %s: %s", aggregate, building, outcome
+            )
+            result.failed.append(
+                FailedDownload(aggregate, target_folder / building.file_path(aggregate), describe_error(outcome))
+            )
+        else:
+            result.paths.append(outcome)
+    return result
 
 
 async def _async_process_load_curve_aggregate(

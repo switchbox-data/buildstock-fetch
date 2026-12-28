@@ -15,7 +15,14 @@ from httpx import AsyncClient
 
 from .building_ import Building
 from .constants import OEDI_WEB_URL
-from .shared import DownloadAndProcessProgress, download, estimate_download_size
+from .shared import (
+    DownloadAndProcessProgress,
+    DownloadResult,
+    FailedDownload,
+    describe_error,
+    download,
+    estimate_download_size,
+)
 
 ENERGY_MODEL_FILE_TYPE = Literal["hpxml", "schedule"]
 
@@ -27,11 +34,11 @@ async def download_and_process_energy_models_batch(
     buildings: Collection[Building],
     semaphore: asyncio.Semaphore | None = None,
     processing_semaphore: asyncio.Semaphore | None = None,
-) -> list[Path]:
+) -> DownloadResult:
     semaphore = semaphore or asyncio.Semaphore(200)
     processing_semaphore = processing_semaphore or asyncio.Semaphore(1)
     if not buildings:
-        return []
+        return DownloadResult()
     sample_size = min(len(buildings), 100)
     sample_download_size = await estimate_download_size(
         client,
@@ -58,9 +65,10 @@ async def download_and_process_energy_models_batch(
         )
         for building in buildings
     ]
+    result = DownloadResult()
     with progress.live():
-        nested = await asyncio.gather(*tasks)
-    return [_ for n in nested for _ in n]
+        result.extend(*await asyncio.gather(*tasks))
+    return result
 
 
 async def _download_and_process_energy_models_for_building_logged(
@@ -71,9 +79,10 @@ async def _download_and_process_energy_models_for_building_logged(
     progress: DownloadAndProcessProgress,
     semaphore: asyncio.Semaphore,
     processing_semaphore: asyncio.Semaphore,
-) -> list[Path]:
+) -> DownloadResult:
+    requested = sorted(set(file_types))
     try:
-        return await _download_and_process_energy_models_for_building(
+        paths = await _download_and_process_energy_models_for_building(
             target_folder,
             client,
             file_types,
@@ -86,7 +95,18 @@ async def _download_and_process_energy_models_for_building_logged(
         logging.getLogger(__name__).exception(
             "Error while processing building %s", building, exc_info=e.with_traceback(None)
         )
-        return []
+        reason = describe_error(e)
+        return DownloadResult(
+            failed=[FailedDownload(_, target_folder / building.file_path(_), reason) for _ in requested]
+        )
+    # The archive downloaded, but it may not hold every file asked for.
+    written = set(paths)
+    missing = [
+        FailedDownload(file_type, expected, "not found in the downloaded archive")
+        for file_type in requested
+        if (expected := target_folder / building.file_path(file_type)) not in written
+    ]
+    return DownloadResult(paths=paths, failed=missing)
 
 
 @tenacity.retry(

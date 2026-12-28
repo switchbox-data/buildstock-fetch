@@ -237,7 +237,7 @@ def main(  # noqa: C901
     if logmem:
         asyncio.run(run_with_logmem(callee))
     else:
-        _ = asyncio.run(callee)
+        asyncio.run(callee)
 
 
 async def run_with_logmem(callee: Awaitable) -> None:  # pyright: ignore[reportMissingTypeArgument, reportUnknownParameterType]

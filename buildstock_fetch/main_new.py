@@ -19,6 +19,7 @@ from buildstock_fetch.constants import METADATA_DIR
 from buildstock_fetch.energymodels import ENERGY_MODEL_FILE_TYPE, download_and_process_energy_models_batch
 from buildstock_fetch.metadata import download_and_process_metadata_batch
 from buildstock_fetch.releases import RELEASES, BuildstockRelease
+from buildstock_fetch.shared import DownloadResult
 from buildstock_fetch.tripschedules import download_and_process_trip_schedules_batch
 from buildstock_fetch.types import (
     FileType,
@@ -29,6 +30,9 @@ from buildstock_fetch.types import (
 from buildstock_fetch.weather import download_and_process_weather_batch
 
 from .loadcurves import LoadCurve, download_and_process_load_curves_batch
+
+DEFAULT_MAX_TASKS = 15
+"""How many files to download at the same time, unless the caller says otherwise."""
 
 
 @dataclass(frozen=True)
@@ -42,10 +46,29 @@ async def download_and_process_all(
     target_folder: Path,
     buildings: Collection[Building],
     file_types: Collection[FileType],
-    max_tasks: int = 200,
+    max_tasks: int = DEFAULT_MAX_TASKS,
     max_connections: int | None = None,
     max_processing_tasks: int | None = None,
-) -> None:
+) -> DownloadResult:
+    """Download the requested file types for the buildings and write them under `target_folder`.
+
+    This is the one downloader. `fetch_bldg_data` runs it for Python callers, and the `bsf`
+    command reaches it through `fetch_bldg_data`.
+
+    Args:
+        target_folder: Folder to write to. Files go under `<release>/<file type>/state=<state>/`.
+        buildings: The buildings to download.
+        file_types: The file types to download for each building.
+        max_tasks: How many files to download at the same time.
+        max_connections: How many HTTP connections to keep open. Defaults to `max_tasks`.
+        max_processing_tasks: How many downloaded files to process at the same time.
+            Defaults to the number of CPUs.
+
+    Returns:
+        The files written, and the files that were attempted and could not be written.
+        A failed download does not raise: it is logged and listed in the result.
+    """
+    result = DownloadResult()
     max_connections = max_connections or max_tasks
     max_processing_tasks = max_processing_tasks or os.cpu_count() or 2
     semaphore = asyncio.Semaphore(max_tasks)
@@ -57,48 +80,46 @@ async def download_and_process_all(
     s3_client_ = s3_session.client("s3", config=AioConfig(signature_version=UNSIGNED))  # pyright: ignore[reportUnknownMemberType]
     async with httpx.AsyncClient(limits=limits, timeout=timeout) as client, s3_client_ as s3_client:
         if "metadata" in file_types_:
-            _ = await download_and_process_metadata_batch(target_folder, client, buildings)
+            result.extend(await download_and_process_metadata_batch(target_folder, client, buildings))
         curves: set[LoadCurve] = {"load_curve_15min", "load_curve_hourly", "load_curve_daily", "load_curve_monthly"}
         if curves & file_types_:
-            _ = await download_and_process_load_curves_batch(
-                target_folder,
-                client,
-                curves & file_types_,
-                list(buildings),
-                semaphore,
-                processing_semaphore,
+            result.extend(
+                await download_and_process_load_curves_batch(
+                    target_folder,
+                    client,
+                    curves & file_types_,
+                    list(buildings),
+                    semaphore,
+                    processing_semaphore,
+                )
             )
         if "load_curve_annual" in file_types_:
-            _ = await download_and_process_annual_results(
-                target_folder,
-                client,
-                buildings,
-            )
+            result.extend(await download_and_process_annual_results(target_folder, client, buildings))
         energy_models: set[ENERGY_MODEL_FILE_TYPE] = {"hpxml", "schedule"}
         if energy_models & file_types_:
-            _ = await download_and_process_energy_models_batch(
-                target_folder,
-                client,
-                energy_models & file_types_,
-                buildings,
-                semaphore,
-                processing_semaphore,
+            result.extend(
+                await download_and_process_energy_models_batch(
+                    target_folder,
+                    client,
+                    energy_models & file_types_,
+                    buildings,
+                    semaphore,
+                    processing_semaphore,
+                )
             )
         if "trip_schedules" in file_types_:
-            _ = await download_and_process_trip_schedules_batch(
-                target_folder,
-                s3_client,
-                buildings,
-                semaphore,
-                processing_semaphore,
+            result.extend(
+                await download_and_process_trip_schedules_batch(
+                    target_folder,
+                    s3_client,
+                    buildings,
+                    semaphore,
+                    processing_semaphore,
+                )
             )
-        if "weather" in file_types:
-            _ = await download_and_process_weather_batch(
-                target_folder,
-                client,
-                buildings,
-                semaphore,
-            )
+        if "weather" in file_types_:
+            result.extend(await download_and_process_weather_batch(target_folder, client, buildings, semaphore))
+    return result.without_duplicates()
 
 
 def list_buildings(
