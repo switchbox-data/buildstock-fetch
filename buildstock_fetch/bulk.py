@@ -1,0 +1,861 @@
+"""Load curves in the bulk layout: a few large files per state and upgrade, sorted by PUMA.
+
+bsf downloads load curves as one file per building:
+
+    <release>/load_curve_hourly/state=NY/upgrade=00/100-0.parquet
+
+The bulk layout holds the same rows in a few large files, in a folder of its own next to
+the per-building one:
+
+    <release>/load_curve_hourly_bulk/state=NY/upgrade=00/part-00000.parquet
+
+In the bulk layout:
+
+- Buildings are sorted by `in.puma`, then `bldg_id`. Each building's rows are sorted by `timestamp`.
+- Buildings are split evenly into files, and each file evenly into row groups, so no file or
+  row group is a small leftover. A building is never split across two row groups.
+- Two columns are added at the end: `in.puma`, so a reader can filter by geography and skip
+  row groups, and `bsf_version`, the version of bsf that downloaded the building (empty when
+  it isn't known).
+
+This module has the code that writes the bulk layout (`plan_bulk_files`,
+`write_bulk_load_curves`) and the function that converts a folder from one layout to the
+other (`convert_load_curves`).
+"""
+
+import logging
+import os
+import shutil
+import threading
+import uuid
+from collections.abc import Callable, Collection, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, TypeVar, cast, get_args
+
+import polars as pl
+import pyarrow.parquet as pq
+
+from .constants import METADATA_DIR
+from .releases import RELEASES
+from .types import ReleaseKey, is_valid_release_key
+
+__all__ = [
+    "BSF_VERSION_COLUMN",
+    "BULK_FOLDER_SUFFIX",
+    "DEFAULT_ROWS_PER_FILE",
+    "DEFAULT_ROWS_PER_ROW_GROUP",
+    "LOAD_CURVE_FILE_TYPES",
+    "PUMA_COLUMN",
+    "BulkBuilding",
+    "BulkFilePlan",
+    "Conversion",
+    "ConversionError",
+    "ConvertedFolder",
+    "Layout",
+    "LoadCurveFileType",
+    "TargetNotEmptyError",
+    "convert_load_curves",
+    "plan_bulk_files",
+    "puma_by_bldg_id",
+    "write_bulk_load_curves",
+]
+
+logger = logging.getLogger(__name__)
+
+Layout = Literal["bulk", "per_building"]
+LoadCurveFileType = Literal["load_curve_15min", "load_curve_hourly", "load_curve_daily", "load_curve_monthly"]
+
+LOAD_CURVE_FILE_TYPES: tuple[LoadCurveFileType, ...] = get_args(LoadCurveFileType)
+"""The file types bsf writes one file per building, and so the ones that have a bulk layout."""
+
+BULK_FOLDER_SUFFIX = "_bulk"
+"""Added to a file type to name its bulk folder: `load_curve_hourly_bulk`."""
+
+PUMA_COLUMN = "in.puma"
+BSF_VERSION_COLUMN = "bsf_version"
+
+# Chosen by the benchmark in switchbox-data/rate-design-platform#707. For hourly data (8,760
+# rows per building) they are 64 buildings per row group and 256 buildings per file.
+DEFAULT_ROWS_PER_ROW_GROUP = 560_640
+DEFAULT_ROWS_PER_FILE = 2_242_560
+
+# Each worker holds one row group in memory. Converting Rhode Island's hourly curves at the default
+# sizes peaked at 2.4 GB with 1 worker and 6.6 GB with 4, and 8 workers were no faster than 4.
+DEFAULT_MAX_WORKERS = 4
+
+_ORDER_COLUMN = "__bsf_order"
+_FOOTER_THREADS = 16
+
+T = TypeVar("T")
+
+ReadRows = Callable[[Sequence[int]], pl.DataFrame]
+"""Given building IDs, returns all their load curve rows in one frame."""
+
+ProgressCallback = Callable[[Path, int, int], None]
+"""Called with the folder being written, the steps done so far and the total number of steps."""
+
+
+class ConversionError(ValueError):
+    """The data cannot be written in, or read from, the bulk layout."""
+
+
+class _StoppedError(Exception):
+    """Raised in a worker thread to end it early, after another thread failed."""
+
+
+class TargetNotEmptyError(FileExistsError):
+    """A folder the conversion would write to already holds data."""
+
+    def __init__(self, targets: Sequence[Path]) -> None:
+        self.targets = list(targets)
+        listed = "\n".join(f"  {target}" for target in self.targets)
+        super().__init__(
+            f"{len(self.targets)} target folder(s) already hold data:\n{listed}\n"
+            "Pass replace=True (--replace) to delete what they hold and write the converted data in its place."
+        )
+
+
+@dataclass(frozen=True)
+class BulkBuilding:
+    """A building to write in the bulk layout, with the PUMA it is sorted by."""
+
+    bldg_id: int
+    puma: str | None
+
+
+@dataclass(frozen=True)
+class BulkFilePlan:
+    """One file of the bulk layout: its name, and the buildings of each of its row groups."""
+
+    filename: str
+    row_groups: tuple[tuple[BulkBuilding, ...], ...]
+
+    @property
+    def buildings(self) -> tuple[BulkBuilding, ...]:
+        return tuple(building for row_group in self.row_groups for building in row_group)
+
+
+@dataclass(frozen=True)
+class ConvertedFolder:
+    """What a conversion wrote for one file type, state and upgrade."""
+
+    file_type: LoadCurveFileType
+    state: str
+    upgrade: str
+    source: Path
+    target: Path
+    buildings: int
+    files: int
+    rows: int
+
+
+@dataclass(frozen=True)
+class Conversion:
+    """The result of `convert_load_curves`."""
+
+    folders: list[ConvertedFolder]
+    bldg_ids_not_found: frozenset[int]
+    """The requested building IDs that are in none of the converted folders."""
+
+
+def plan_bulk_files(
+    buildings: Iterable[BulkBuilding],
+    rows_per_building: int,
+    rows_per_row_group: int = DEFAULT_ROWS_PER_ROW_GROUP,
+    rows_per_file: int = DEFAULT_ROWS_PER_FILE,
+) -> list[BulkFilePlan]:
+    """Decide which buildings go in which file and row group of the bulk layout.
+
+    Buildings are sorted by PUMA, then building ID (buildings without a PUMA go last). They
+    are split evenly into as few files as hold at most `rows_per_file` rows each, and each
+    file evenly into as few row groups as hold at most `rows_per_row_group` rows each. A
+    row group always holds at least one whole building.
+
+    For example, 1,911 buildings of 8,760 rows at the default sizes fit 64 to a row group
+    and 256 to a file. That gives 8 files of 238 or 239 buildings, each with 4 row groups
+    of 59 or 60 buildings.
+
+    Args:
+        buildings: The buildings to write.
+        rows_per_building: How many rows one building has: 8,760 for hourly data.
+        rows_per_row_group: The most rows a row group may hold.
+        rows_per_file: The most rows a file may hold.
+
+    Returns:
+        One plan per file, in order: `part-00000.parquet`, `part-00001.parquet`, and so on.
+
+    Raises:
+        ValueError: If a size is not positive, a file would be smaller than a row group, or
+            a building is listed twice.
+    """
+    if rows_per_building < 1 or rows_per_row_group < 1 or rows_per_file < 1:
+        msg = "rows_per_building, rows_per_row_group and rows_per_file must all be at least 1"
+        raise ValueError(msg)
+    if rows_per_file < rows_per_row_group:
+        msg = f"rows_per_file ({rows_per_file}) must be at least rows_per_row_group ({rows_per_row_group})"
+        raise ValueError(msg)
+
+    ordered = sorted(buildings, key=_sort_key)
+    if len({building.bldg_id for building in ordered}) != len(ordered):
+        msg = "A building is listed more than once"
+        raise ValueError(msg)
+
+    buildings_per_row_group = max(1, rows_per_row_group // rows_per_building)
+    buildings_per_file = max(buildings_per_row_group, rows_per_file // rows_per_building)
+    return [
+        BulkFilePlan(
+            filename=f"part-{index:05d}.parquet",
+            row_groups=tuple(tuple(group) for group in _split_evenly(in_file, buildings_per_row_group)),
+        )
+        for index, in_file in enumerate(_split_evenly(ordered, buildings_per_file))
+    ]
+
+
+def write_bulk_load_curves(
+    target_dir: Path,
+    buildings: Iterable[BulkBuilding],
+    read_rows: ReadRows,
+    rows_per_building: int,
+    *,
+    bsf_version: str | None = None,
+    rows_per_row_group: int = DEFAULT_ROWS_PER_ROW_GROUP,
+    rows_per_file: int = DEFAULT_ROWS_PER_FILE,
+    max_workers: int | None = None,
+    on_buildings_written: Callable[[int], None] | None = None,
+) -> list[Path]:
+    """Write buildings' load curves into `target_dir` in the bulk layout.
+
+    One row group is read and written at a time, so each worker never holds more than one
+    row group in memory. Each file is written under a temporary name and renamed when it is
+    complete, so a crash never leaves a half-written `part-*.parquet`.
+
+    `target_dir` should be empty. Files already there are not removed.
+
+    Args:
+        target_dir: The folder to write the `part-*.parquet` files to. Created if missing.
+        buildings: The buildings to write, each with its PUMA.
+        read_rows: Called with the building IDs of one row group; returns all their rows.
+            The frame must have `bldg_id` and `timestamp` columns, and the same columns
+            every time. If it has a `bsf_version` column, those values are kept.
+        rows_per_building: How many rows one building has. See `plan_bulk_files`.
+        bsf_version: The bsf version that downloaded these buildings, written to the
+            `bsf_version` column. Leave as None when it isn't known.
+        rows_per_row_group: The most rows a row group may hold.
+        rows_per_file: The most rows a file may hold.
+        max_workers: How many files to write at the same time. Defaults to 4.
+        on_buildings_written: Called after each row group with the number of buildings in it.
+            It can be called from several threads.
+
+    Returns:
+        The files written, in order.
+
+    Raises:
+        ConversionError: If `read_rows` returns other buildings than were asked for, lacks
+            a needed column, or returns different columns for different row groups.
+    """
+    plans = plan_bulk_files(buildings, rows_per_building, rows_per_row_group, rows_per_file)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    schemas = _SameSchema()
+    stop = threading.Event()
+
+    def write(plan: BulkFilePlan) -> Path:
+        path = target_dir / plan.filename
+        try:
+            _write_bulk_file(path, plan, read_rows, bsf_version, schemas, stop, on_buildings_written)
+        except BaseException:
+            stop.set()
+            raise
+        return path
+
+    return _run_in_threads(write, plans, max_workers, stop)
+
+
+def puma_by_bldg_id(release: ReleaseKey, state: str) -> dict[int, str | None]:
+    """Look up the PUMA of every building of a release and state, in the building list that ships with bsf.
+
+    Raises:
+        ConversionError: If a building has more than one PUMA. That is the case for the
+            ComStock releases that list a building once per county.
+    """
+    release_obj = RELEASES[release]
+    partition = (
+        METADATA_DIR
+        / f"product={release_obj.product}"
+        / f"release_year={release_obj.year}"
+        / f"weather_file={release_obj.weather}"
+        / f"release_version={release_obj.version}"
+        / f"state={state}"
+    )
+    if not partition.exists():
+        return {}
+    frame = (
+        pl
+        .scan_parquet(str(partition / "*.parquet"), hive_partitioning=False)
+        .select("bldg_id", "puma")
+        .unique()
+        .collect()
+    )
+    if frame["bldg_id"].n_unique() != frame.height:
+        msg = (
+            f"Some buildings of {release} in {state} are in more than one PUMA, so they cannot be sorted by PUMA. "
+            "The bulk layout does not cover this release."
+        )
+        raise ConversionError(msg)
+    return dict(zip(frame["bldg_id"].to_list(), frame["puma"].to_list(), strict=True))
+
+
+def convert_load_curves(  # noqa: C901
+    release_dir: Path | str,
+    to: Layout = "bulk",
+    *,
+    release: str | None = None,
+    file_types: Collection[str] | None = None,
+    states: Collection[str] | None = None,
+    upgrades: Collection[str | int] | None = None,
+    bldg_ids: Collection[int] | None = None,
+    bsf_version: str | None = None,
+    rows_per_row_group: int = DEFAULT_ROWS_PER_ROW_GROUP,
+    rows_per_file: int = DEFAULT_ROWS_PER_FILE,
+    replace: bool = False,
+    max_workers: int | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> Conversion:
+    """Convert load curves that are already on disk from one layout to the other.
+
+    With `to="bulk"`, each `<file type>/state=XX/upgrade=NN/` folder of per-building files
+    is written as `<file type>_bulk/state=XX/upgrade=NN/part-*.parquet`. With
+    `to="per_building"` it goes the other way, and the two columns the bulk layout adds
+    (`in.puma`, `bsf_version`) are dropped, so the files match what bsf downloads.
+
+    The source folders are not changed. Each target folder is written under a temporary
+    name inside `release_dir` and moved into place when it is complete, so a conversion
+    that fails or is interrupted leaves the target as it was.
+
+    Args:
+        release_dir: The folder of one release, the one that holds `load_curve_hourly/`
+            and the other file types: for example `./data/res_2024_amy2018_2`. A local path.
+        to: The layout to write: "bulk" or "per_building".
+        release: The bsf release the load curves came from, such as "res_2024_amy2018_2".
+            Each building's PUMA is taken from that release's building list. Defaults to
+            the name of `release_dir`; pass it when the folder has another name. Only used
+            with `to="bulk"`.
+        file_types: The load curve types to convert. Defaults to every type found.
+        states: The states to convert, such as ["NY", "RI"]. Defaults to every state found.
+        upgrades: The upgrades to convert, such as ["0", "1"]. Defaults to every upgrade found.
+        bldg_ids: Only write these buildings. Only with `to="per_building"`.
+        bsf_version: The bsf version that downloaded the per-building files, written to the
+            `bsf_version` column. The files themselves don't record it, so the column is
+            left empty unless this is given. Only with `to="bulk"`.
+        rows_per_row_group: The most rows a row group may hold. Only with `to="bulk"`.
+        rows_per_file: The most rows a file may hold. Only with `to="bulk"`.
+        replace: If a target folder already holds data, delete it and write the converted
+            data in its place. Without this, the conversion stops before writing anything.
+        max_workers: How many files to work on at the same time. Defaults to 4. Each worker
+            holds one row group in memory, and needs about 1.5 GB at the default sizes.
+        on_progress: Called as the work advances with the target folder, the steps done and
+            the total (buildings when writing bulk, row groups when writing per-building).
+
+    Returns:
+        What was written for each file type, state and upgrade, and the requested building
+        IDs that were found nowhere.
+
+    Raises:
+        TargetNotEmptyError: If a target folder already holds data and `replace` is False.
+        ConversionError: If there is nothing to convert, a building is not in the
+            release's building list, or the files of a folder don't have the same columns.
+        ValueError: If an argument is not valid.
+    """
+    release_dir = Path(release_dir)
+    if to not in get_args(Layout):
+        msg = f"to must be one of {get_args(Layout)}, not {to!r}"
+        raise ValueError(msg)
+    if not release_dir.is_dir():
+        msg = f"{release_dir} is not a folder"
+        raise ValueError(msg)
+    if to == "per_building" and bsf_version is not None:
+        msg = "bsf_version only applies when converting to the bulk layout"
+        raise ValueError(msg)
+    if to == "bulk" and bldg_ids is not None:
+        msg = "bldg_ids only applies when converting to per-building files"
+        raise ValueError(msg)
+    selected_types = _parse_file_types(file_types)
+    release_key = _parse_release(release or release_dir.name) if to == "bulk" else None
+    wanted = None if bldg_ids is None else frozenset(bldg_ids)
+
+    folders = _find_folders(
+        release_dir,
+        to,
+        selected_types,
+        None if states is None else {state.upper() for state in states},
+        None if upgrades is None else {int(upgrade) for upgrade in upgrades},
+    )
+    if not folders:
+        source_layout = "per-building" if to == "bulk" else "bulk"
+        msg = f"No {source_layout} load curves to convert were found in {release_dir}"
+        raise ConversionError(msg)
+    occupied = [folder.target for folder in folders if _holds_data(folder.target)]
+    if occupied and not replace:
+        raise TargetNotEmptyError(occupied)
+
+    converted: list[ConvertedFolder] = []
+    found: set[int] = set()
+    for folder in folders:
+        scratch = release_dir / f".bsf-convert-{uuid.uuid4().hex[:12]}"
+        new_dir = scratch / "new"
+        new_dir.mkdir(parents=True)
+        try:
+            if release_key is not None:
+                written = _write_as_bulk(
+                    folder,
+                    new_dir,
+                    release_key,
+                    bsf_version,
+                    rows_per_row_group,
+                    rows_per_file,
+                    max_workers,
+                    on_progress,
+                )
+            else:
+                written = _write_as_per_building(folder, new_dir, wanted, max_workers, on_progress)
+            found |= written.bldg_ids
+            if not written.bldg_ids:
+                continue
+            _move_into_place(new_dir, folder.target, scratch)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        result = ConvertedFolder(
+            file_type=folder.file_type,
+            state=folder.state,
+            upgrade=folder.upgrade,
+            source=folder.source,
+            target=folder.target,
+            buildings=len(written.bldg_ids),
+            files=written.files,
+            rows=written.rows,
+        )
+        logger.info(
+            "Wrote %s: %d buildings in %d files (%d rows)", result.target, result.buildings, result.files, result.rows
+        )
+        converted.append(result)
+
+    not_found = frozenset() if wanted is None else wanted - found
+    if not_found:
+        logger.warning("%d requested building(s) were not found in the converted folders", len(not_found))
+    return Conversion(folders=converted, bldg_ids_not_found=not_found)
+
+
+# --- Writing the bulk layout ---
+
+
+class _SameSchema:
+    """Checks that every row group written by one call has the same columns and types."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._schema: Any = None
+
+    def check(self, schema: Any, filename: str) -> None:
+        with self._lock:
+            if self._schema is None:
+                self._schema = schema
+                return
+            expected = self._schema
+        if not schema.equals(expected, check_metadata=False):
+            msg = f"The buildings of {filename} don't have the same columns as the others. {_schema_difference(expected, schema)}"
+            raise ConversionError(msg)
+
+
+def _write_bulk_file(
+    path: Path,
+    plan: BulkFilePlan,
+    read_rows: ReadRows,
+    bsf_version: str | None,
+    schemas: _SameSchema,
+    stop: threading.Event,
+    on_buildings_written: Callable[[int], None] | None,
+) -> None:
+    temporary = path.with_name(f".{path.name}.tmp")
+    writer: Any = None
+    try:
+        for row_group in plan.row_groups:
+            if stop.is_set():
+                raise _StoppedError
+            table = _row_group_frame(row_group, read_rows, bsf_version).to_arrow()
+            schemas.check(table.schema, path.name)
+            if writer is None:
+                writer = pq.ParquetWriter(temporary, table.schema, compression="zstd", compression_level=3)
+            # One call, one row group: without row_group_size pyarrow would split large tables.
+            writer.write_table(table, row_group_size=table.num_rows)
+            if on_buildings_written is not None:
+                on_buildings_written(len(row_group))
+        if writer is not None:
+            writer.close()
+            writer = None
+            os.replace(temporary, path)
+    finally:
+        if writer is not None:
+            writer.close()
+        temporary.unlink(missing_ok=True)
+
+
+def _row_group_frame(row_group: Sequence[BulkBuilding], read_rows: ReadRows, bsf_version: str | None) -> pl.DataFrame:
+    """Read one row group's buildings, add the two bulk columns and put the rows in order."""
+    ids = [building.bldg_id for building in row_group]
+    frame = read_rows(ids)
+    for column in ("bldg_id", "timestamp"):
+        if column not in frame.columns:
+            msg = f"The load curve rows have no '{column}' column"
+            raise ConversionError(msg)
+    returned = set(frame["bldg_id"].unique().to_list())
+    if returned != set(ids):
+        missing, extra = sorted(set(ids) - returned), sorted(returned - set(ids))
+        msg = f"Asked for the rows of {len(ids)} buildings and got other buildings back (missing: {missing[:10]}, not asked for: {extra[:10]})"
+        raise ConversionError(msg)
+
+    id_type = frame.schema["bldg_id"]
+    old = pl.Series(ids, dtype=id_type)
+    pumas = pl.Series([building.puma for building in row_group], dtype=pl.String)
+    order = pl.Series(range(len(ids)), dtype=pl.UInt32)
+    version = (
+        pl.col(BSF_VERSION_COLUMN).cast(pl.String)
+        if BSF_VERSION_COLUMN in frame.columns
+        else pl.lit(bsf_version, dtype=pl.String)
+    )
+    kept = [column for column in frame.columns if column not in (PUMA_COLUMN, BSF_VERSION_COLUMN)]
+    frame = frame.select(
+        *kept,
+        pl.col("bldg_id").replace_strict(old, pumas, return_dtype=pl.String).alias(PUMA_COLUMN),
+        version.alias(BSF_VERSION_COLUMN),
+        pl.col("bldg_id").replace_strict(old, order, return_dtype=pl.UInt32).alias(_ORDER_COLUMN),
+    )
+    if not _is_in_order(frame):
+        frame = frame.sort(_ORDER_COLUMN, "timestamp")
+    return frame.drop(_ORDER_COLUMN)
+
+
+def _is_in_order(frame: pl.DataFrame) -> bool:
+    """Whether the rows are already sorted by building, then timestamp. Sorting copies every column, so skip it if so."""
+    step = pl.col(_ORDER_COLUMN).cast(pl.Int64).diff()
+    in_order = (step > 0) | ((step == 0) & (pl.col("timestamp").diff() >= pl.duration(seconds=0)))
+    return bool(frame.select(in_order.fill_null(True).all()).item())
+
+
+# --- Converting a folder ---
+
+
+@dataclass(frozen=True)
+class _Folder:
+    file_type: LoadCurveFileType
+    state: str
+    upgrade: str
+    source: Path
+    target: Path
+
+
+@dataclass(frozen=True)
+class _Written:
+    bldg_ids: frozenset[int]
+    files: int
+    rows: int
+
+
+@dataclass(frozen=True)
+class _SourceFile:
+    path: Path
+    bldg_id: int
+    rows: int
+    schema: Any
+
+
+def _find_folders(
+    release_dir: Path,
+    to: Layout,
+    file_types: Sequence[LoadCurveFileType],
+    states: set[str] | None,
+    upgrades: set[int] | None,
+) -> list[_Folder]:
+    folders = []
+    for file_type in file_types:
+        per_building, bulk = release_dir / file_type, release_dir / f"{file_type}{BULK_FOLDER_SUFFIX}"
+        source_root, target_root = (per_building, bulk) if to == "bulk" else (bulk, per_building)
+        for source in sorted(source_root.glob("state=*/upgrade=*")):
+            state, upgrade = source.parent.name.removeprefix("state="), source.name.removeprefix("upgrade=")
+            if not source.is_dir() or not upgrade.isdigit() or not any(source.glob("*.parquet")):
+                continue
+            if (states is not None and state.upper() not in states) or (
+                upgrades is not None and int(upgrade) not in upgrades
+            ):
+                continue
+            target = target_root / source.parent.name / source.name
+            folders.append(_Folder(file_type, state, upgrade, source, target))
+    return folders
+
+
+def _write_as_bulk(
+    folder: _Folder,
+    new_dir: Path,
+    release: ReleaseKey,
+    bsf_version: str | None,
+    rows_per_row_group: int,
+    rows_per_file: int,
+    max_workers: int | None,
+    on_progress: ProgressCallback | None,
+) -> _Written:
+    paths = sorted(folder.source.glob("*.parquet"))
+    with ThreadPoolExecutor(_FOOTER_THREADS) as executor:
+        sources = list(executor.map(_read_footer, paths))
+
+    path_of: dict[int, Path] = {}
+    for source in sources:
+        if source.bldg_id in path_of:
+            msg = f"Building {source.bldg_id} is in two files: {path_of[source.bldg_id]} and {source.path}"
+            raise ConversionError(msg)
+        path_of[source.bldg_id] = source.path
+        if not source.schema.equals(sources[0].schema, check_metadata=False):
+            msg = (
+                f"{source.path.name} doesn't have the same columns as {sources[0].path.name}, in {folder.source}. "
+                f"{_schema_difference(sources[0].schema, source.schema)} "
+                "Files with different columns can't share a bulk folder; download these buildings again."
+            )
+            raise ConversionError(msg)
+
+    pumas = puma_by_bldg_id(release, folder.state)
+    unknown = sorted(path_of.keys() - pumas.keys())
+    if unknown:
+        msg = (
+            f"{len(unknown)} building(s) in {folder.source} are not in the building list of {release} for "
+            f"{folder.state}, so their PUMA is unknown: {unknown[:10]}{' ...' if len(unknown) > 10 else ''}. "
+            "If these load curves came from another release, pass it as release= (--release)."
+        )
+        raise ConversionError(msg)
+
+    progress = _Progress(folder.target, len(path_of), on_progress)
+    written = write_bulk_load_curves(
+        new_dir,
+        [BulkBuilding(bldg_id, pumas[bldg_id]) for bldg_id in path_of],
+        lambda ids: pl.read_parquet([path_of[bldg_id] for bldg_id in ids], hive_partitioning=False),
+        rows_per_building=max(source.rows for source in sources),
+        bsf_version=bsf_version,
+        rows_per_row_group=rows_per_row_group,
+        rows_per_file=rows_per_file,
+        max_workers=max_workers,
+        on_buildings_written=progress.advance,
+    )
+    return _Written(frozenset(path_of), len(written), sum(source.rows for source in sources))
+
+
+def _read_footer(path: Path) -> _SourceFile:
+    """Read a per-building file's building ID, row count and columns from its footer, without reading its data."""
+    metadata = pq.read_metadata(path)
+    names: list[str] = metadata.schema.names
+    if "bldg_id" not in names:
+        msg = f"{path} has no 'bldg_id' column"
+        raise ConversionError(msg)
+    if metadata.num_rows == 0:
+        msg = f"{path} has no rows"
+        raise ConversionError(msg)
+    index = names.index("bldg_id")
+    ids: set[int] = set()
+    for row_group in range(metadata.num_row_groups):
+        statistics = metadata.row_group(row_group).column(index).statistics
+        if statistics is None or not statistics.has_min_max:
+            ids = set(pl.read_parquet(path, columns=["bldg_id"], hive_partitioning=False)["bldg_id"].unique().to_list())
+            break
+        ids.update((statistics.min, statistics.max))
+    if len(ids) != 1:
+        msg = f"{path} holds {len(ids)} buildings; a per-building file must hold exactly one"
+        raise ConversionError(msg)
+    return _SourceFile(path, int(ids.pop()), int(metadata.num_rows), metadata.schema.to_arrow_schema())
+
+
+def _write_as_per_building(
+    folder: _Folder,
+    new_dir: Path,
+    wanted: frozenset[int] | None,
+    max_workers: int | None,
+    on_progress: ProgressCallback | None,
+) -> _Written:
+    paths = sorted(folder.source.glob("*.parquet"))
+    with ThreadPoolExecutor(_FOOTER_THREADS) as executor:
+        row_groups = list(executor.map(lambda path: int(pq.read_metadata(path).num_row_groups), paths))
+    progress = _Progress(folder.target, sum(row_groups), on_progress)
+    upgrade_number = int(folder.upgrade)
+    lock = threading.Lock()
+    written: set[int] = set()
+    stop = threading.Event()
+
+    def split(path: Path) -> int:
+        rows = 0
+        bulk_file = pq.ParquetFile(path)
+        try:
+            for index in range(bulk_file.num_row_groups):
+                if stop.is_set():
+                    raise _StoppedError  # noqa: TRY301
+                rows += _split_row_group(bulk_file, index, path, new_dir, upgrade_number, wanted, written, lock)
+                progress.advance(1)
+        except BaseException:
+            stop.set()
+            raise
+        finally:
+            bulk_file.close()
+        return rows
+
+    rows = sum(_run_in_threads(split, paths, max_workers, stop))
+    return _Written(frozenset(written), len(written), rows)
+
+
+def _split_row_group(
+    bulk_file: Any,
+    index: int,
+    path: Path,
+    new_dir: Path,
+    upgrade_number: int,
+    wanted: frozenset[int] | None,
+    written: set[int],
+    lock: threading.Lock,
+) -> int:
+    """Write one file per building for one row group of a bulk file. Returns the number of rows written."""
+    if wanted is not None:
+        # Reading one column is cheap. Skip the row group if it has none of the wanted buildings.
+        ids_here = set(bulk_file.read_row_group(index, columns=["bldg_id"]).column("bldg_id").unique().to_pylist())
+        if not ids_here & wanted:
+            return 0
+    frame = cast(pl.DataFrame, pl.from_arrow(bulk_file.read_row_group(index)))
+    if wanted is not None:
+        frame = frame.filter(pl.col("bldg_id").is_in(sorted(wanted)))
+    frame = frame.select([column for column in frame.columns if column not in (PUMA_COLUMN, BSF_VERSION_COLUMN)])
+    for building in frame.partition_by("bldg_id", maintain_order=True):
+        bldg_id = int(building["bldg_id"][0])
+        with lock:
+            if bldg_id in written:
+                msg = f"Building {bldg_id} is in more than one row group (found again in {path}), so this is not a bulk folder bsf wrote"
+                raise ConversionError(msg)
+            written.add(bldg_id)
+        # The name bsf gives a downloaded load curve file: <building ID>-<upgrade>.parquet
+        building.write_parquet(new_dir / f"{bldg_id}-{upgrade_number}.parquet")
+    return frame.height
+
+
+# --- Helpers ---
+
+
+class _Progress:
+    def __init__(self, folder: Path, total: int, callback: ProgressCallback | None) -> None:
+        self._folder, self._total, self._callback = folder, total, callback
+        self._done = 0
+        self._lock = threading.Lock()
+
+    def advance(self, steps: int) -> None:
+        if self._callback is None:
+            return
+        with self._lock:
+            self._done += steps
+            self._callback(self._folder, self._done, self._total)
+
+
+def _run_in_threads(
+    work: Callable[[T], Any],
+    items: Sequence[T],
+    max_workers: int | None,
+    stop: threading.Event,
+) -> list[Any]:
+    """Run `work` on each item in a few threads and return the results in order.
+
+    If any fails, the others are told to stop at their next row group, and the error that
+    caused the stop is raised.
+    """
+    workers = max(1, min(max_workers or DEFAULT_MAX_WORKERS, len(items) or 1))
+    with ThreadPoolExecutor(workers, thread_name_prefix="buildstock-fetch-bulk") as executor:
+        futures = [executor.submit(work, item) for item in items]
+        try:
+            wait(futures)
+        except BaseException:
+            # Reached on Ctrl-C. Don't start the files still waiting, and stop the ones running.
+            stop.set()
+            for future in futures:
+                future.cancel()
+            raise
+    errors = [error for future in futures if (error := future.exception()) is not None]
+    for error in errors:
+        if not isinstance(error, _StoppedError):
+            raise error
+    if errors:
+        raise errors[0]
+    return [future.result() for future in futures]
+
+
+def _move_into_place(new_dir: Path, target: Path, scratch: Path) -> None:
+    """Make the finished folder the target. What the target held before is moved aside, and deleted with `scratch`."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    replaced = scratch / "replaced"
+    had_data = target.exists()
+    if had_data:
+        os.rename(target, replaced)
+    try:
+        os.rename(new_dir, target)
+    except BaseException:
+        if had_data:
+            os.rename(replaced, target)
+        raise
+
+
+def _holds_data(folder: Path) -> bool:
+    return folder.is_dir() and any(folder.iterdir())
+
+
+def _parse_file_types(file_types: Collection[str] | None) -> list[LoadCurveFileType]:
+    if file_types is None:
+        return list(LOAD_CURVE_FILE_TYPES)
+    unknown = sorted(set(file_types) - set(LOAD_CURVE_FILE_TYPES))
+    if unknown:
+        msg = f"Only load curves have a bulk layout ({', '.join(LOAD_CURVE_FILE_TYPES)}), not: {', '.join(unknown)}"
+        raise ValueError(msg)
+    return [file_type for file_type in LOAD_CURVE_FILE_TYPES if file_type in file_types]
+
+
+def _parse_release(name: str) -> ReleaseKey:
+    if not is_valid_release_key(name):
+        msg = (
+            f"'{name}' is not a bsf release, so its buildings' PUMAs can't be looked up. "
+            "Pass the release these load curves came from as release= (--release), for example res_2024_amy2018_2."
+        )
+        raise ValueError(msg)
+    return name
+
+
+def _sort_key(building: BulkBuilding) -> tuple[bool, str, int]:
+    return (building.puma is None, building.puma or "", building.bldg_id)
+
+
+def _split_evenly(items: Sequence[T], most_per_part: int) -> list[Sequence[T]]:
+    """Split into as few parts as hold at most `most_per_part` items each, with sizes that differ by at most one."""
+    if not items:
+        return []
+    parts = -(-len(items) // most_per_part)
+    size, larger = divmod(len(items), parts)
+    result, start = [], 0
+    for index in range(parts):
+        end = start + size + (1 if index < larger else 0)
+        result.append(items[start:end])
+        start = end
+    return result
+
+
+def _schema_difference(expected: Any, actual: Any) -> str:
+    expected_types = dict(zip(expected.names, expected.types, strict=True))
+    actual_types = dict(zip(actual.names, actual.types, strict=True))
+    missing = sorted(expected_types.keys() - actual_types.keys())
+    added = sorted(actual_types.keys() - expected_types.keys())
+    retyped = sorted(
+        name for name in expected_types.keys() & actual_types.keys() if expected_types[name] != actual_types[name]
+    )
+    parts = []
+    if missing:
+        parts.append(f"Missing columns: {missing[:5]}.")
+    if added:
+        parts.append(f"Extra columns: {added[:5]}.")
+    if retyped:
+        parts.append(f"Columns of another type: {retyped[:5]}.")
+    return " ".join(parts) or "The columns are in another order."
