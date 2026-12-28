@@ -213,6 +213,7 @@ per_rule_ignores.DEP002 = [
   "types-boto3",
   "pandas-stubs",
   # Development utilities (only used in utils/)
+  "requests",
   "boto3",
   "botocore",
   "pyarrow",

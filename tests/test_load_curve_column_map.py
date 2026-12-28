@@ -6,8 +6,10 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from buildstock_fetch.building_ import Building
 from buildstock_fetch.constants import LOAD_CURVE_COLUMN_AGGREGATION
-from buildstock_fetch.loadcurves import _load_aggregation_rules
+from buildstock_fetch.loadcurves import LoadCurve, _load_aggregation_rules, _process_load_curve_aggregate
+from buildstock_fetch.types import ReleaseKey, normalize_upgrade_id
 
 VALID_AGGREGATE_FUNCTIONS = {"sum", "mean", "first"}
 
@@ -181,69 +183,52 @@ def test_load_aggregation_rules_res_2025_amy2012_1_is_cached():
 
 
 # ---------------------------------------------------------------------------
-# main.py aggregation path (year-level CSV)
+# The downloader's aggregation, run on a 15-minute load curve file
 # ---------------------------------------------------------------------------
 
 
-def _make_2025_load_curve_df(columns: list[str]) -> pl.DataFrame:
-    """Build a minimal synthetic 15-min load curve DataFrame with 2025 column names."""
-    n = 4
-    base = datetime(2025, 1, 1, 0, 15)
-    timestamps = [base + timedelta(minutes=15 * i) for i in range(n)]
-    data: dict[str, list] = {"timestamp": timestamps}
-    for col in columns:
-        if col in ("bldg_id",):
-            data[col] = [1] * n
-        elif col == "timestamp":
-            continue
-        else:
-            data[col] = [1.0] * n
-    return pl.DataFrame(data)
+def _aggregate_one_hour(tmp_path: Path, release: ReleaseKey, load_curve_type: LoadCurve) -> pl.DataFrame:
+    """Write one hour of 15-minute data where every value is 1, and aggregate it as the downloader does."""
+    columns = pl.read_csv(LOAD_CURVE_COLUMN_AGGREGATION / f"{release}.csv")["name"].to_list()
+    start = datetime(2025, 1, 1, 0, 15)
+    data: dict[str, list[datetime] | list[int] | list[float]] = {
+        "timestamp": [start + timedelta(minutes=15 * i) for i in range(4)]
+    }
+    for column in columns:
+        if column != "timestamp":
+            data[column] = [1] * 4 if column == "bldg_id" else [1.0] * 4
+    source = tmp_path / "load_curve_15min.parquet"
+    pl.DataFrame(data).write_parquet(source)
+    building = Building(1, release, normalize_upgrade_id("0"), "NY", None)
+    return pl.read_parquet(_process_load_curve_aggregate(tmp_path, source, load_curve_type, building))
 
 
-def test_aggregate_load_curve_2025_year_path():
-    """_aggregate_load_curve_aggregate correctly loads the 2025 CSV and aggregates."""
-    from buildstock_fetch.main import _aggregate_load_curve_aggregate
-
-    csv_path = LOAD_CURVE_COLUMN_AGGREGATION / "2025_resstock_load_curve_columns.csv"
-    csv_cols = pl.read_csv(csv_path)["name"].to_list()
-    df = _make_2025_load_curve_df(csv_cols)
-
-    result = _aggregate_load_curve_aggregate(df, "hourly", "2025")
-
-    assert "timestamp" in result.columns
-    assert result.height > 0
+def _first_column_with_rule(release: ReleaseKey, rule: str) -> str:
+    rules = pl.read_csv(LOAD_CURVE_COLUMN_AGGREGATION / f"{release}.csv")
+    return rules.filter(pl.col("Aggregate_function") == rule, pl.col("name") != "bldg_id")["name"][0]
 
 
-def test_aggregate_load_curve_2025_sum_columns_are_summed():
-    """Sum columns should add up correctly across 15-min intervals."""
-    from buildstock_fetch.main import _aggregate_load_curve_aggregate
+def test_aggregate_load_curve_2025_writes_one_row_per_hour(tmp_path: Path):
+    """The four 15-minute rows of one hour become one row, stamped with the start of that hour."""
+    result = _aggregate_one_hour(tmp_path, "res_2025_amy2012_1", "load_curve_hourly")
 
-    csv_path = LOAD_CURVE_COLUMN_AGGREGATION / "2025_resstock_load_curve_columns.csv"
-
-    # Use only sum + first columns to keep the DataFrame simple
-    sum_cols = pl.read_csv(csv_path).filter(pl.col("Aggregate_function").is_in(["sum", "first"]))["name"].to_list()
-    df = _make_2025_load_curve_df(sum_cols)
-
-    result = _aggregate_load_curve_aggregate(df, "hourly", "2025")
-
-    # Each hour has 4 x 15-min rows all with value 1.0 -> sum should be 4.0
-    energy_col = next(c for c in result.columns if c.startswith("out.electricity.") and c != "timestamp")
-    assert result[energy_col][0] == pytest.approx(4.0)
+    assert result.height == 1
+    assert result["timestamp"][0] == datetime(2025, 1, 1, 0, 0)
+    assert (result["year"][0], result["month"][0], result["day"][0], result["hour"][0]) == (2025, 1, 1, 0)
 
 
-def test_aggregate_load_curve_2025_mean_columns_are_averaged():
+def test_aggregate_load_curve_2025_sum_columns_are_summed(tmp_path: Path):
+    """Sum columns should add up across 15-min intervals: four values of 1.0 give 4.0."""
+    result = _aggregate_one_hour(tmp_path, "res_2025_amy2012_1", "load_curve_hourly")
+
+    assert result[_first_column_with_rule("res_2025_amy2012_1", "sum")][0] == pytest.approx(4.0)
+
+
+def test_aggregate_load_curve_2025_mean_columns_are_averaged(tmp_path: Path):
     """Mean columns should be averaged, not summed, across 15-min intervals."""
-    from buildstock_fetch.main import _aggregate_load_curve_aggregate
+    result = _aggregate_one_hour(tmp_path, "res_2025_amy2012_1", "load_curve_hourly")
 
-    csv_path = LOAD_CURVE_COLUMN_AGGREGATION / "2025_resstock_load_curve_columns.csv"
-    mean_cols = pl.read_csv(csv_path).filter(pl.col("Aggregate_function").is_in(["mean", "first"]))["name"].to_list()
-    df = _make_2025_load_curve_df(mean_cols)
-
-    result = _aggregate_load_curve_aggregate(df, "hourly", "2025")
-
-    temp_col = next(c for c in result.columns if "temperature" in c or "_temp" in c)
-    assert result[temp_col][0] == pytest.approx(1.0)
+    assert result[_first_column_with_rule("res_2025_amy2012_1", "mean")][0] == pytest.approx(1.0)
 
 
 # ---------------------------------------------------------------------------
