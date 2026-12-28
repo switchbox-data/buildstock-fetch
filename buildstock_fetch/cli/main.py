@@ -1,9 +1,10 @@
-import asyncio
+import contextlib
 import importlib.metadata
 import logging
 import pprint
 import re
-from collections.abc import Awaitable
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, cast, get_args
 
@@ -11,7 +12,6 @@ import polars as pl
 import psutil
 import questionary
 import typer
-from async_timer.timer import Timer
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.panel import Panel
@@ -19,7 +19,8 @@ from rich.table import Table
 from typing_extensions import Never
 
 from buildstock_fetch.building_ import Building
-from buildstock_fetch.main_new import download_and_process_all, list_buildings
+from buildstock_fetch.main import fetch_bldg_data
+from buildstock_fetch.main_new import DEFAULT_MAX_TASKS, list_buildings
 from buildstock_fetch.releases import RELEASES, BuildstockReleases
 from buildstock_fetch.types import (
     FileType,
@@ -133,7 +134,7 @@ def main(  # noqa: C901
     ] = None,
     tasks: Annotated[
         int, typer.Option("--tasks", "-t", help="Number of files to download at the same time", min=1, max=100)
-    ] = 15,
+    ] = DEFAULT_MAX_TASKS,
     connections: Annotated[int | None, typer.Option("--connections", help="Number of http connections")] = None,
     processing_tasks: Annotated[
         int | None, typer.Option("--processing_tasks", help="Number of processing tasks")
@@ -216,6 +217,11 @@ def main(  # noqa: C901
             if state not in release.trip_schedule_states:
                 console.print(f"[yellow]The following state is not available for trip schedules: {state}[/yellow]")
 
+    if "weather" in inputs.file_types:
+        for state in sorted(inputs.states):
+            if state not in release.weather_map_available_states:
+                console.print(f"[yellow]The following state is not available for weather files: {state}[/yellow]")
+
     building_groups = fetch_building_groups(inputs_final)
     if bldg_ids is not None:
         building_groups = filter_building_groups_by_id(building_groups, bldg_ids)
@@ -225,24 +231,35 @@ def main(  # noqa: C901
             buildings |= set(select_buildings_for_sample(group.buildings, sample))
     else:
         buildings = get_buildings_sample(building_groups)
-    callee = download_and_process_all(
-        inputs_final.output_directory,
-        buildings,
-        inputs_final.file_types,
-        max_tasks=tasks,
-        max_connections=connections,
-        max_processing_tasks=processing_tasks,
-    )
 
-    if logmem:
-        asyncio.run(run_with_logmem(callee))
-    else:
-        asyncio.run(callee)
+    # The command only collects the request. fetch_bldg_data, the Python API, does the download.
+    with log_memory_every(10) if logmem else contextlib.nullcontext():
+        fetch_bldg_data(
+            buildings,
+            inputs_final.file_types,
+            inputs_final.output_directory,
+            max_tasks=tasks,
+            max_connections=connections,
+            max_processing_tasks=processing_tasks,
+        )
 
 
-async def run_with_logmem(callee: Awaitable) -> None:  # pyright: ignore[reportMissingTypeArgument, reportUnknownParameterType]
-    async with Timer(10, print_memory_info):  # pyright: ignore[reportUnknownArgumentType]
-        _ = await callee  # pyright: ignore[reportUnknownVariableType]
+@contextlib.contextmanager
+def log_memory_every(seconds: float) -> Iterator[None]:
+    """Print this process's memory use every `seconds` seconds, until the block ends."""
+    done = threading.Event()
+
+    def report() -> None:
+        while not done.wait(seconds):
+            print_memory_info()
+
+    reporter = threading.Thread(target=report, name="buildstock-fetch-logmem", daemon=True)
+    reporter.start()
+    try:
+        yield
+    finally:
+        done.set()
+        reporter.join()
 
 
 def select_product(releases: BuildstockReleases, inputs: InputsMaybe) -> ResCom:

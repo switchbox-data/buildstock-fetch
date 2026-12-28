@@ -3,15 +3,18 @@
 import _thread
 import asyncio
 import threading
+import time
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 import pytest
+from typer.testing import CliRunner
 
 from buildstock_fetch import main
 from buildstock_fetch.building import BuildingID
 from buildstock_fetch.building_ import Building, UnavailableFileTypeError
+from buildstock_fetch.cli.main import app, log_memory_every
 from buildstock_fetch.main import fetch_bldg_data, fetch_bldg_ids
 from buildstock_fetch.main_new import list_buildings
 from buildstock_fetch.shared import DownloadResult
@@ -47,6 +50,48 @@ def test_fetch_bldg_data_writes_the_files_and_returns_their_paths(fake_oedi: Fak
     assert failed == []
     assert set(paths) == files_in(tmp_path)
     assert set(paths) == {tmp_path / b.file_path(file_type) for b in buildings for file_type in FILE_TYPES}
+
+
+def test_the_bsf_command_and_fetch_bldg_data_write_identical_files(fake_oedi: FakeOEDI, tmp_path: Path):
+    states, upgrades = ("NY", "RI"), ("0", "1")
+    serve(
+        fake_oedi,
+        [b for s in states for u in upgrades for b in list_buildings(RELEASE, s, normalize_upgrade_id(u), 2)],
+    )
+
+    from_command = CliRunner().invoke(
+        app,
+        [
+            *("--product", "resstock", "--release_year", "2024", "--weather_file", "amy2018", "--release_version", "2"),
+            *("--states", " ".join(states), "--upgrade_id", " ".join(upgrades), "--file_type", " ".join(FILE_TYPES)),
+            *("--output_directory", str(tmp_path / "command"), "--sample", "2"),
+        ],
+    )
+    assert from_command.exit_code == 0, from_command.output
+    bldg_ids = [
+        bldg_id
+        for state in states
+        for upgrade in upgrades
+        for bldg_id in fetch_bldg_ids("resstock", "2024", "amy2018", "2", state, upgrade)[:2]
+    ]
+    paths, failed = fetch_bldg_data(bldg_ids, FILE_TYPES, tmp_path / "python")
+
+    def contents(folder: Path) -> dict[Path, bytes]:
+        return {path.relative_to(folder): path.read_bytes() for path in files_in(folder)}
+
+    assert failed == []
+    assert set(paths) == files_in(tmp_path / "python")
+    # 2 states x 2 upgrades, each with a metadata file, an annual results file, and 2 curves for each of 2 buildings.
+    assert len(paths) == 2 * 2 * (1 + 1 + 2 * 2)
+    assert contents(tmp_path / "command") == contents(tmp_path / "python")
+
+
+def test_logmem_reports_memory_use_until_the_block_ends(capsys: pytest.CaptureFixture[str]):
+    with log_memory_every(0.01):
+        time.sleep(0.3)
+
+    assert "RSS Memory Usage" in capsys.readouterr().out
+    assert [thread for thread in threading.enumerate() if thread.name == "buildstock-fetch-logmem"] == []
 
 
 def test_fetch_bldg_data_takes_building_objects_too(fake_oedi: FakeOEDI, tmp_path: Path):
