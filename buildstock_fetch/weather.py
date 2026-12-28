@@ -55,12 +55,6 @@ async def download_and_process_weather_batch(
     return [_ for n in result for _ in n]
 
 
-@tenacity.retry(
-    retry=tenacity.retry_if_exception_type(httpx.HTTPError),
-    wait=tenacity.wait_exponential(2),
-    stop=tenacity.stop_after_attempt(9),
-    after=lambda e: logging.getLogger(__name__).warning("Retrying %s", e),
-)
 async def _download_and_process_logged(
     target_folder: Path,
     client: AsyncClient,
@@ -76,6 +70,14 @@ async def _download_and_process_logged(
         return []
 
 
+# The retry has to wrap the function that raises. On the logging wrapper above it never fired,
+# because that wrapper catches every error first.
+@tenacity.retry(
+    retry=tenacity.retry_if_exception_type(httpx.HTTPError),
+    wait=tenacity.wait_exponential(2),
+    stop=tenacity.stop_after_attempt(9),
+    after=lambda e: logging.getLogger(__name__).warning("Retrying %s", e),
+)
 async def _download_and_process(
     target_folder: Path,
     client: AsyncClient,

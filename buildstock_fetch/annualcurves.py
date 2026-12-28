@@ -101,8 +101,12 @@ async def _download_and_process_annual_results(
             out_path = target_folder / rel_path
             out_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = out_path.with_suffix(".tmp.parquet")
-            lf = lf.filter(pl.col(name="bldg_id").is_in(buildings_set))
-            final_lf = pl.concat([pl.scan_parquet(out_path), lf]).unique() if out_path.exists() else lf
+            # Filter into a new name: one source file can feed several output files (one per
+            # state in releases with a single national file), and each needs the full source.
+            partition_lf = lf.filter(pl.col(name="bldg_id").is_in(buildings_set))
+            final_lf = (
+                pl.concat([pl.scan_parquet(out_path), partition_lf]).unique() if out_path.exists() else partition_lf
+            )
             final_lf.sink_parquet(tmp_path)
             _ = tmp_path.rename(out_path)
             result.append(out_path)
