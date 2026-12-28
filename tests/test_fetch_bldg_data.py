@@ -2,6 +2,7 @@
 
 import _thread
 import asyncio
+import signal
 import threading
 import time
 from collections.abc import Collection
@@ -9,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from click.testing import Result
 from typer.testing import CliRunner
 
 from buildstock_fetch import main
@@ -54,7 +54,7 @@ def test_fetch_bldg_data_writes_the_files_and_returns_their_paths(fake_oedi: Fak
     assert set(paths) == {tmp_path / b.file_path(file_type) for b in buildings for file_type in FILE_TYPES}
 
 
-def run_bsf(output_directory: Path, file_types: Collection[str], states: Collection[str] = ("NY",)) -> Result:
+def run_bsf(output_directory: Path, file_types: Collection[str], states: Collection[str] = ("NY",)) -> Any:
     """Run the bsf command for the first 2 buildings of each state and upgrade."""
     return CliRunner().invoke(
         app,
@@ -171,13 +171,16 @@ async def test_fetch_bldg_data_works_when_an_event_loop_is_already_running(fake_
 
 def test_interrupting_a_download_running_in_its_own_thread_stops_it():
     # In a notebook the download runs in a second thread. Interrupting the cell has to stop that thread too.
+    # A shell can start pytest with interrupts ignored (as a background job). Handle them as usual here.
+    previous_handler = signal.signal(signal.SIGINT, signal.default_int_handler)
     running = threading.Event()
     stopped = threading.Event()
 
-    async def download_forever() -> None:
+    async def download_until_stopped() -> None:
         running.set()
         try:
-            await asyncio.Event().wait()
+            # Far longer than the test needs. It ends the test if the interrupt never arrives.
+            await asyncio.sleep(30)
         except asyncio.CancelledError:
             stopped.set()
             raise
@@ -188,9 +191,12 @@ def test_interrupting_a_download_running_in_its_own_thread_stops_it():
 
     interrupter = threading.Thread(target=interrupt_once_running)
     interrupter.start()
-    with pytest.raises(KeyboardInterrupt):
-        main._run_in_new_thread(download_forever())
-    interrupter.join()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            main._run_in_new_thread(download_until_stopped())
+    finally:
+        interrupter.join()
+        signal.signal(signal.SIGINT, previous_handler)
 
     assert stopped.is_set()
 
