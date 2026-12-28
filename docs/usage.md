@@ -272,10 +272,18 @@ Select output directory: ./data
 | `--release_year` | `-y` | Release year | `--release_year 2022` |
 | `--weather_file` | `-w` | Weather file type | `--weather_file tmy3` |
 | `--release_version` | `-r` | Release version | `--release_version 1` |
-| `--states` | `-s` | States (space-separated) | `--states "CA NY TX"` |
+| `--states` | `-st` | States (space-separated) | `--states "CA NY TX"` |
 | `--file_type` | `-f` | File types (space-separated) | `--file_type "metadata hpxml"` |
 | `--upgrade_id` | `-u` | Upgrade IDs (space-separated) | `--upgrade_id "0 1 2"` |
 | `--output_directory` | `-o` | Output directory | `--output_directory ./data` |
+| `--sample` | `-sm` | Number of buildings to download for each state and upgrade. `0` downloads all of them. Without it, `bsf` asks | `--sample 10` |
+| `--bldg_ids_file` | `-b` | Only download the building IDs in this file (CSV, Parquet or text) | `--bldg_ids_file my_buildings.csv` |
+| `--tasks` | `-t` | Number of files to download at the same time, 1 to 100. Default 15 | `--tasks 5` |
+| `--connections` | | Number of HTTP connections to keep open. Default: same as `--tasks` | `--connections 10` |
+| `--processing_tasks` | | Number of downloaded files to process at the same time. Default: number of CPUs | `--processing_tasks 4` |
+| `--loglevel` | | How much to log: `critical`, `error`, `warning`, `info` or `debug`. Default `error` | `--loglevel warning` |
+| `--logmem` | | Log memory use every 10 seconds | `--logmem` |
+| `--version` | | Print the version and exit | `--version` |
 
 You can also run
 
