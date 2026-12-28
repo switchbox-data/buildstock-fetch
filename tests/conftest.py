@@ -1,11 +1,106 @@
 """Shared pytest fixtures for all test modules."""
 
+import functools
+import io
+from collections.abc import Collection
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import httpx
+import polars as pl
 import pytest
+import tenacity
 
+from buildstock_fetch import annualcurves, energymodels, loadcurves, metadata, weather
+from buildstock_fetch.building_ import Building
+from buildstock_fetch.constants import LOAD_CURVE_COLUMN_AGGREGATION, OEDI_WEB_URL
 from buildstock_fetch.main import fetch_bldg_data, fetch_bldg_ids
+from buildstock_fetch.types import ReleaseKey
+
+
+class FakeOEDI:
+    """Stands in for NREL's OEDI file server, so download tests run without a network.
+
+    `files` maps a path under `OEDI_WEB_URL` to its content. A path that was not added answers 404.
+    """
+
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+        self.requests: list[tuple[str, str]] = []
+        self._failures_left: dict[str, int] = {}
+
+    def add(self, path: str, content: bytes) -> None:
+        self.files[path] = content
+
+    def add_parquet(self, path: str, frame: pl.DataFrame) -> None:
+        buffer = io.BytesIO()
+        frame.write_parquet(buffer)
+        self.add(path, buffer.getvalue())
+
+    def fail(self, path: str, times: int) -> None:
+        """Answer the next `times` downloads of `path` with a server error."""
+        self._failures_left[path] = times
+
+    def count(self, method: str, path: str) -> int:
+        return self.requests.count((method, path))
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if not url.startswith(OEDI_WEB_URL):
+            return httpx.Response(404)
+        path = url.removeprefix(OEDI_WEB_URL)
+        self.requests.append((request.method, path))
+        if request.method == "GET" and self._failures_left.get(path, 0) > 0:
+            self._failures_left[path] -= 1
+            return httpx.Response(503)
+        if path not in self.files:
+            return httpx.Response(404)
+        return httpx.Response(200, content=self.files[path])
+
+
+@pytest.fixture
+def fake_oedi(monkeypatch: pytest.MonkeyPatch) -> FakeOEDI:
+    """Route the downloader's HTTP requests to a `FakeOEDI`, and retry without waiting."""
+    server = FakeOEDI()
+    client_with_fake_server = functools.partial(httpx.AsyncClient, transport=httpx.MockTransport(server.handler))
+    monkeypatch.setattr(httpx, "AsyncClient", client_with_fake_server)
+    for retried in (
+        metadata._download_and_process_metadata,
+        annualcurves._download_and_process_annual_results,
+        loadcurves._download_and_process_load_curves_for_building,
+        energymodels._download_and_process_energy_models_for_building,
+        weather._download_and_process,
+    ):
+        monkeypatch.setattr(retried.retry, "wait", tenacity.wait_none())
+    return server
+
+
+def fake_metadata_and_annual_results(buildings: Collection[Building]) -> pl.DataFrame:
+    """A small file shaped like NREL's metadata and annual results, with two buildings nobody asked for."""
+    ids = [building.id for building in buildings] + [9_999_998, 9_999_999]
+    return pl.DataFrame({
+        "bldg_id": ids,
+        "upgrade": [0] * len(ids),
+        "weight": [252.3] * len(ids),
+        "in.sqft": [float(1000 + id_ % 7) for id_ in ids],
+        "out.electricity.total.energy_consumption": [float(id_ % 11) for id_ in ids],
+    })
+
+
+def fake_load_curve_15min(release: ReleaseKey, bldg_id: int, hours: int = 2) -> pl.DataFrame:
+    """A 15-minute load curve with every column the release's aggregation rules name."""
+    columns = pl.read_csv(LOAD_CURVE_COLUMN_AGGREGATION / f"{release}.csv")["name"].to_list()
+    rows = hours * 4
+    start = datetime(2018, 1, 1, 0, 15)
+    data: dict[str, list[datetime] | list[int] | list[float]] = {
+        "timestamp": [start + timedelta(minutes=15 * i) for i in range(rows)]
+    }
+    for column in columns:
+        if column == "timestamp":
+            continue
+        data[column] = [bldg_id] * rows if column == "bldg_id" else [float(i + 1) for i in range(rows)]
+    return pl.DataFrame(data)
 
 
 @pytest.fixture(scope="session")

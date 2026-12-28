@@ -272,10 +272,18 @@ Select output directory: ./data
 | `--release_year` | `-y` | Release year | `--release_year 2022` |
 | `--weather_file` | `-w` | Weather file type | `--weather_file tmy3` |
 | `--release_version` | `-r` | Release version | `--release_version 1` |
-| `--states` | `-s` | States (space-separated) | `--states "CA NY TX"` |
+| `--states` | `-st` | States (space-separated) | `--states "CA NY TX"` |
 | `--file_type` | `-f` | File types (space-separated) | `--file_type "metadata hpxml"` |
 | `--upgrade_id` | `-u` | Upgrade IDs (space-separated) | `--upgrade_id "0 1 2"` |
 | `--output_directory` | `-o` | Output directory | `--output_directory ./data` |
+| `--sample` | `-sm` | Number of buildings to download for each state and upgrade. `0` downloads all of them. Without it, `bsf` asks | `--sample 10` |
+| `--bldg_ids_file` | `-b` | Only download the building IDs in this file (CSV, Parquet or text) | `--bldg_ids_file my_buildings.csv` |
+| `--tasks` | `-t` | Number of files to download at the same time, 1 to 100. Default 15 | `--tasks 5` |
+| `--connections` | | Number of HTTP connections to keep open. Default: same as `--tasks` | `--connections 10` |
+| `--processing_tasks` | | Number of downloaded files to process at the same time. Default: number of CPUs | `--processing_tasks 4` |
+| `--loglevel` | | How much to log: `critical`, `error`, `warning`, `info` or `debug`. Default `error` | `--loglevel warning` |
+| `--logmem` | | Log memory use every 10 seconds | `--logmem` |
+| `--version` | | Print the version and exit | `--version` |
 
 You can also run
 
@@ -298,7 +306,7 @@ to see these options
 
 ### Python API
 
-You can also use BuildStock Fetch programmatically:
+You can also download from Python. `fetch_bldg_data` is the function the `bsf` command itself calls, so both give the same files for the same request.
 
 ```python
 from buildstock_fetch.main import fetch_bldg_ids, fetch_bldg_data
@@ -314,10 +322,42 @@ bldg_ids = fetch_bldg_ids(
     upgrade_id="0"
 )
 
-# Download data
+# Download data for the first 10 buildings
 downloaded_paths, failed_downloads = fetch_bldg_data(
-    bldg_ids=bldg_ids,
+    bldg_ids=bldg_ids[:10],
     file_type=("metadata", "load_curve_15min"),
     output_dir=Path("./data")
 )
 ```
+
+#### Options of `fetch_bldg_data`
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `bldg_ids` | required | The buildings to download: what `fetch_bldg_ids` returns. They can span several states, upgrades and releases. |
+| `file_type` | required | The file types to download for each building, such as `("metadata", "load_curve_hourly")`. See [Available File Types](#available-file-types); `weather` and `trip_schedules` are accepted too. |
+| `output_dir` | required | Folder to write to. Files go under `<release>/<file type>/state=<state>/upgrade=<upgrade>/`; trip schedules have no `upgrade` folder. |
+| `max_tasks` | `15` | Number of files to download at the same time. Same as `--tasks`. |
+| `max_workers` | none | The older name for `max_tasks`. Pass one or the other. |
+| `max_connections` | same as `max_tasks` | Number of HTTP connections to keep open. Same as `--connections`. |
+| `max_processing_tasks` | number of CPUs | Number of downloaded files to process at the same time. Same as `--processing_tasks`. |
+| `weather_states` | none | No longer needed, and ignored. Weather files are downloaded for every state the release has them for. |
+
+`max_tasks`, `max_connections` and `max_processing_tasks` must be passed by name.
+
+#### What `fetch_bldg_data` returns
+
+Two lists:
+
+1. The path of every file written.
+2. The path of every file that was attempted and could not be written. The reason for each is logged. A failed download does not raise an error, so check this list.
+
+Weather files and trip schedules exist for a few states only. Where a release does not have them for a state, nothing is attempted: a warning is logged, and the file is in neither list.
+
+A request that cannot be right raises a `ValueError` before anything is downloaded: an unknown file type, a file type the release does not offer, or a building that is not in its release and state.
+
+The `bsf` command prints the same two lists as counts, and exits with code 1 if any download failed.
+
+#### In a notebook
+
+`fetch_bldg_data` works in a Jupyter notebook as it does in a script. Interrupting the cell stops the download.

@@ -246,15 +246,6 @@ wheels = [
 ]
 
 [[package]]
-name = "async-timer"
-version = "1.3.2"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/bc/f8/64b9c1be063a9f093ba6b43a2b0e4589ef8a81086ec110d64bc65935cc9b/async_timer-1.3.2.tar.gz", hash = "sha256:5dddc377363723e7460397a1574fca0b49a5a9a9cc1d1ced4d664aad36f9c48f", size = 57309, upload-time = "2026-06-07T12:15:41.116Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/6e/f9/c2d2289daae030993ad6b802daa3d602c4cafc38fce338d68fe6eb4972ca/async_timer-1.3.2-py3-none-any.whl", hash = "sha256:9501e213933e9095dbcdb92e0f98084dce5e8cad3da3bc3ee05c6bcab712d974", size = 27088, upload-time = "2026-06-07T12:15:40.076Z" },
-]
-
-[[package]]
 name = "attrs"
 version = "26.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -349,17 +340,13 @@ source = { editable = "." }
 dependencies = [
     { name = "aioboto3" },
     { name = "aiofiles" },
-    { name = "async-timer" },
-    { name = "boto3" },
     { name = "botocore" },
     { name = "cloudpathlib" },
     { name = "httpx" },
     { name = "polars" },
     { name = "prek" },
     { name = "psutil" },
-    { name = "pyarrow" },
     { name = "questionary" },
-    { name = "requests" },
     { name = "rich" },
     { name = "tenacity" },
     { name = "tomli" },
@@ -382,9 +369,11 @@ dev = [
     { name = "mypy" },
     { name = "numpy" },
     { name = "pandas-stubs" },
+    { name = "pyarrow" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-recording" },
+    { name = "requests" },
     { name = "ruff" },
     { name = "scikit-learn" },
     { name = "tox-uv" },
@@ -398,6 +387,8 @@ dev-utils = [
     { name = "boto3" },
     { name = "botocore" },
     { name = "numpy" },
+    { name = "pyarrow" },
+    { name = "requests" },
     { name = "scikit-learn" },
     { name = "xmltodict" },
 ]
@@ -425,9 +416,7 @@ test = [
 requires-dist = [
     { name = "aioboto3", specifier = ">=15.5.0" },
     { name = "aiofiles", specifier = ">=25.1.0" },
-    { name = "async-timer", specifier = ">=1.1.6" },
     { name = "awscli", marker = "extra == 'dev-utils'", specifier = ">=1.32.0" },
-    { name = "boto3", specifier = ">=1.33.0" },
     { name = "boto3", marker = "extra == 'dev-utils'", specifier = ">=1.33.0" },
     { name = "botocore", specifier = ">=1.33.0" },
     { name = "botocore", marker = "extra == 'dev-utils'", specifier = ">=1.33.0" },
@@ -444,12 +433,12 @@ requires-dist = [
     { name = "polars", specifier = ">=0.20.0" },
     { name = "prek", specifier = ">=0.3.2" },
     { name = "psutil", specifier = ">=7.2.1" },
-    { name = "pyarrow", specifier = ">=14.0.1" },
+    { name = "pyarrow", marker = "extra == 'dev-utils'", specifier = ">=14.0.1" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.2.0" },
     { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=1.3.0" },
     { name = "pytest-recording", marker = "extra == 'test'", specifier = ">=0.13.4" },
     { name = "questionary", specifier = ">=1.11.0" },
-    { name = "requests", specifier = ">=2.32.3" },
+    { name = "requests", marker = "extra == 'dev-utils'", specifier = ">=2.32.3" },
     { name = "rich", specifier = ">=13.9.5" },
     { name = "ruff", marker = "extra == 'lint'", specifier = ">=0.11.5" },
     { name = "scikit-learn", marker = "extra == 'dev-utils'", specifier = ">=1.6.1" },
