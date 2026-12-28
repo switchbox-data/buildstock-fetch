@@ -12,6 +12,7 @@ A Python CLI tool for downloading building energy simulation data from the Natio
 - [Quick Start](#quick-start)
 - [Usage Examples](#usage-examples)
 - [Command Line Interface](#command-line-interface)
+- [Bulk layout for load curves](#bulk-layout-for-load-curves)
 
 ## Background
 
@@ -361,3 +362,86 @@ The `bsf` command prints the same two lists as counts, and exits with code 1 if 
 #### In a notebook
 
 `fetch_bldg_data` works in a Jupyter notebook as it does in a script. Interrupting the cell stops the download.
+
+## Bulk layout for load curves
+
+`bsf` downloads load curves as one Parquet file per building. That is slow to read when you need many buildings, most of all from S3, because every file costs at least one request. The bulk layout holds the same rows in a few large files, sorted by PUMA, in a folder of its own next to the per-building one:
+
+```
+data/res_2024_amy2018_2/
+├── load_curve_hourly/state=RI/upgrade=00/         one file per building
+│   ├── 100-0.parquet
+│   └── ...
+└── load_curve_hourly_bulk/state=RI/upgrade=00/    the bulk layout
+    ├── part-00000.parquet
+    ├── ...
+    └── part-00007.parquet
+```
+
+In the bulk layout:
+
+- Buildings are sorted by `in.puma`, then `bldg_id`, and each building's rows by `timestamp`. A reader that filters on `in.puma` can skip the row groups it doesn't need.
+- Buildings are split evenly into files, and each file evenly into row groups. A building is never split across two row groups.
+- A row group holds at most 560,640 rows and a file at most 2,242,560. For hourly data that is 64 buildings per row group and 256 per file; for 15-minute data, 16 and 64.
+- Two columns are added at the end: `in.puma`, and `bsf_version`, the version of `bsf` that downloaded the building. `bsf_version` is empty when the version isn't known.
+
+It covers the four load curve types that `bsf` writes one file per building: `load_curve_15min`, `load_curve_hourly`, `load_curve_daily` and `load_curve_monthly`.
+
+A download still writes per-building files, and `BuildStockRead` still reads only those. For now, the bulk layout is made by converting a folder you already have.
+
+### Converting a folder
+
+`bsf convert` takes the folder of one release and writes the other layout next to what is there. The files it reads are left as they are.
+
+```bash
+# Per-building files to the bulk layout, for every load curve type, state and upgrade in the folder
+bsf convert ./data/res_2024_amy2018_2
+
+# Only New York's hourly curves, recording which bsf version downloaded them
+bsf convert ./data/res_2024_amy2018_2 --file_type load_curve_hourly --states NY --bsf_version 1.6.7
+
+# The bulk layout back to per-building files, for the buildings listed in a file
+bsf convert ./data/res_2024_amy2018_2 --to per_building --bldg_ids_file my_buildings.csv
+```
+
+| Option | Description |
+|--------|-------------|
+| `--to` | The layout to write: `bulk` (the default) or `per_building` |
+| `--file_type`, `-f` | Load curve types to convert (space-separated). Default: all found |
+| `--states`, `-st` | States to convert (space-separated). Default: all found |
+| `--upgrade_id`, `-u` | Upgrade IDs to convert (space-separated). Default: all found |
+| `--release` | The `bsf` release the load curves came from, such as `res_2024_amy2018_2`. Needed when the folder is not named after it |
+| `--bsf_version` | With `--to bulk`: the `bsf` version that downloaded the files. The files don't record it, so the column stays empty unless you pass it |
+| `--bldg_ids_file`, `-b` | With `--to per_building`: only write these buildings. Same file formats as for a download |
+| `--rows_per_row_group` | With `--to bulk`: the most rows in a row group. Default 560,640 |
+| `--rows_per_file` | With `--to bulk`: the most rows in a file. Default 2,242,560 |
+| `--replace` | Delete what a target folder already holds, and write the converted data in its place |
+| `--workers` | Number of files to work on at the same time. Default 4 |
+
+The same conversion from Python:
+
+```python
+from buildstock_fetch.bulk import convert_load_curves
+
+conversion = convert_load_curves(
+    "./data/res_2024_amy2018_2",
+    to="bulk",
+    file_types=["load_curve_hourly"],
+    states=["NY"],
+    bsf_version="1.6.7",
+)
+for folder in conversion.folders:
+    print(folder.target, folder.buildings, folder.files)
+```
+
+### What to know before converting
+
+- **Existing data is never overwritten by accident.** If a target folder already holds data, the conversion stops before writing anything. With `--replace`, everything in that folder is deleted and replaced, including, for per-building files, buildings that are not part of this conversion.
+- **A conversion that fails or is interrupted leaves the target as it was.** Each folder is written under a temporary name (`.bsf-convert-...` inside the release folder) and moved into place when it is complete. If the process is killed outright, that temporary folder can be left behind; it is safe to delete.
+- **Disk space.** The source files stay, so the conversion needs room for a second copy of what it converts.
+- **Memory and time.** Each worker holds one row group in memory and needs about 1.5 GB at the default sizes. Converting Rhode Island's hourly curves (1,911 buildings, 2.9 GB) on a 10-core laptop took 12 seconds and peaked at 6.6 GB with the default 4 workers, and 32 seconds and 2.4 GB with `--workers 1`.
+- **PUMAs come from the release's building list** that ships with `bsf`. A building that is not in that list for its state stops the conversion. If your folder has another name than the release, for example a copy you adjusted, pass `--release`.
+- **Going back to per-building files drops `in.puma` and `bsf_version`,** so the files have the same columns as the ones `bsf` downloads and can share a folder with them.
+- **All files of a folder must have the same columns.** If they don't, for example because they were downloaded with different `bsf` versions, the conversion stops and names the columns that differ.
+- **Local folders only.** S3 paths are not supported.
+- **ComStock releases that list a building once per county** (`com_2024_amy2018_2` and the 2025 releases) are not covered, because such a building has more than one PUMA.
