@@ -234,7 +234,7 @@ def main(  # noqa: C901
 
     # The command only collects the request. fetch_bldg_data, the Python API, does the download.
     with log_memory_every(10) if logmem else contextlib.nullcontext():
-        fetch_bldg_data(
+        paths, failed = fetch_bldg_data(
             buildings,
             inputs_final.file_types,
             inputs_final.output_directory,
@@ -242,6 +242,10 @@ def main(  # noqa: C901
             max_connections=connections,
             max_processing_tasks=processing_tasks,
         )
+    display_download_summary(paths, failed)
+    if failed:
+        # A script that runs bsf has only the exit code to tell that files are missing.
+        raise typer.Exit(1)
 
 
 @contextlib.contextmanager
@@ -530,6 +534,20 @@ def display_download_parameters(inputs: InputsFinal) -> None:
         f"Output directory: {inputs.output_directory}\n"
     )
     console.print(display)
+
+
+MAX_FAILED_DOWNLOADS_LISTED = 20
+
+
+def display_download_summary(paths: list[Path], failed: list[str]) -> None:
+    console.print(f"\n[green]Downloaded {len(paths)} files.[/green]")
+    if not failed:
+        return
+    console.print(f"[red]{len(failed)} files could not be downloaded:[/red]")
+    for path in failed[:MAX_FAILED_DOWNLOADS_LISTED]:
+        console.print(f"  {path}", style="red", markup=False, highlight=False)
+    if len(failed) > MAX_FAILED_DOWNLOADS_LISTED:
+        console.print(f"  [red]and {len(failed) - MAX_FAILED_DOWNLOADS_LISTED} more[/red]")
 
 
 def fetch_building_groups(inputs: InputsFinal) -> list[BuildingsGroup]:
