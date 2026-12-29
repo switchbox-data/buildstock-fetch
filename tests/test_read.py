@@ -299,3 +299,62 @@ def test_sample_and_building_list_read_the_buildings_in_both(downloaded: Path) -
 
     assert buildings_read(bsr.read_load_curve_hourly(upgrades="0", building_ids=partly_in_sample)) == sample[:2]
     assert buildings_read(bsr.read_load_curve_hourly(upgrades="0", building_ids=[])) == []
+
+
+# --- Filtering by upgrade ---
+
+
+@pytest.fixture
+def downloaded_two_upgrades(downloaded: Path) -> Path:
+    """The same data folder with upgrade 1 added, for metadata and hourly load curves."""
+    release_dir = downloaded / RELEASE
+    write_per_building(release_dir, BLDG_IDS, state="NY", upgrade="01")
+    metadata_dir = release_dir / "metadata" / "state=NY" / "upgrade=01"
+    metadata_dir.mkdir(parents=True)
+    pl.DataFrame({
+        "bldg_id": pl.Series(BLDG_IDS, dtype=pl.Int64),
+        "in.county": ["G3600010"] * len(BLDG_IDS),
+    }).write_parquet(metadata_dir / "metadata.parquet")
+    return downloaded
+
+
+def upgrades_read(frame: pl.LazyFrame) -> list[int]:
+    return sorted(frame.select("upgrade").unique().collect()["upgrade"].to_list())
+
+
+@pytest.mark.parametrize("file_type", ["metadata", "load_curve_hourly"])
+def test_no_upgrades_given_reads_every_upgrade_on_disk(downloaded_two_upgrades: Path, file_type: str) -> None:
+    bsr = BuildStockRead(data_path=downloaded_two_upgrades, release=RELEASE, states="NY")
+
+    assert upgrades_read(bsr.read_parquets(file_type)) == [0, 1]
+    assert upgrades_read(bsr.read_parquets(file_type, upgrades=None)) == [0, 1]
+
+
+@pytest.mark.parametrize("file_type", ["metadata", "load_curve_hourly"])
+def test_empty_upgrades_list_reads_no_rows_but_keeps_the_columns(downloaded_two_upgrades: Path, file_type: str) -> None:
+    bsr = BuildStockRead(data_path=downloaded_two_upgrades, release=RELEASE, states="NY")
+    everything = bsr.read_parquets(file_type).collect()
+
+    nothing = bsr.read_parquets(file_type, upgrades=[]).collect()
+
+    assert everything.height > 0
+    assert nothing.height == 0
+    assert nothing.schema == everything.schema
+
+
+def test_empty_upgrades_list_through_the_named_readers(downloaded_two_upgrades: Path) -> None:
+    bsr = BuildStockRead(data_path=downloaded_two_upgrades, release=RELEASE, states="NY")
+
+    assert bsr.read_load_curve_hourly(upgrades=[]).collect().height == 0
+    assert bsr.read_metadata(upgrades=[]).collect().height == 0
+    # An empty upgrades list wins over a building list that would match.
+    assert bsr.read_load_curve_hourly(upgrades=[], building_ids=[101]).collect().height == 0
+
+
+@pytest.mark.parametrize("file_type", ["metadata", "load_curve_hourly"])
+def test_upgrades_given_reads_only_those_upgrades(downloaded_two_upgrades: Path, file_type: str) -> None:
+    bsr = BuildStockRead(data_path=downloaded_two_upgrades, release=RELEASE, states="NY")
+
+    assert upgrades_read(bsr.read_parquets(file_type, upgrades="1")) == [1]
+    assert upgrades_read(bsr.read_parquets(file_type, upgrades=["0"])) == [0]
+    assert upgrades_read(bsr.read_parquets(file_type, upgrades=["0", "1"])) == [0, 1]

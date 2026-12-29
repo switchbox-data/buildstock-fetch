@@ -258,6 +258,7 @@ class BuildStockRead:
         Args:
             file_type: The file type to read, such as "metadata" or "load_curve_hourly".
             upgrades: The upgrade or upgrades to read. If None, every upgrade found on disk.
+                An empty list returns no rows, with the usual columns.
             building_ids: Only return these buildings. If None, buildings are not filtered.
                 An empty list returns no rows, with the usual columns. With `sample_n`,
                 only the buildings that are both in this list and in the sample are returned.
@@ -331,10 +332,11 @@ class BuildStockRead:
         if self.states is not None:
             lf = lf.filter(pl.col("state").is_in(self.states))
 
-        # Apply upgrade filter if upgrades are specified
+        # Apply upgrade filter if upgrades are specified.
+        # An empty set means "no upgrades", so it is applied too and leaves no rows.
         # Hive partitions treats upgrades as int64
-        if upgrades:
-            upgrade_values = [int(upgrade) for upgrade in upgrades]
+        if upgrades is not None:
+            upgrade_values = sorted(int(upgrade) for upgrade in upgrades)
             lf = lf.filter(pl.col("upgrade").is_in(upgrade_values))
 
         # Apply row-level filters - combine multiple bldg_id filters for efficiency
@@ -379,7 +381,8 @@ class BuildStockRead:
         else:
             upgrades = [normalize_upgrade_id(_) for _ in upgrades]
 
-        # We shouldn't raise an error here - an empty list may be passed intentionally
+        # We shouldn't raise an error here - an empty list may be passed intentionally.
+        # The empty set it becomes makes _apply_filters return no rows.
         if upgrades is not None and not upgrades:
             logging.getLogger(__name__).info("Empty upgrades list got passed into validate_upgrades")
             return frozenset()
