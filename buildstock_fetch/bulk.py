@@ -48,6 +48,7 @@ __all__ = [
     "DEFAULT_ROWS_PER_ROW_GROUP",
     "LOAD_CURVE_FILE_TYPES",
     "PUMA_COLUMN",
+    "BuildingsExistError",
     "BulkBuilding",
     "BulkFilePlan",
     "Conversion",
@@ -106,7 +107,7 @@ class _StoppedError(Exception):
 
 
 class TargetNotEmptyError(FileExistsError):
-    """A folder the conversion would write to already holds data."""
+    """A bulk folder the conversion would write already holds data."""
 
     def __init__(self, targets: Sequence[Path]) -> None:
         self.targets = list(targets)
@@ -114,6 +115,22 @@ class TargetNotEmptyError(FileExistsError):
         super().__init__(
             f"{len(self.targets)} target folder(s) already hold data:\n{listed}\n"
             "Pass replace=True (--replace) to delete what they hold and write the converted data in its place."
+        )
+
+
+class BuildingsExistError(FileExistsError):
+    """Buildings the conversion would write already have a per-building file."""
+
+    def __init__(self, existing: dict[Path, list[int]]) -> None:
+        self.existing = existing
+        listed = "\n".join(
+            f"  {target}: {len(bldg_ids)} building(s), such as {', '.join(str(bldg_id) for bldg_id in bldg_ids[:5])}"
+            for target, bldg_ids in existing.items()
+        )
+        super().__init__(
+            f"{sum(len(bldg_ids) for bldg_ids in existing.values())} building(s) to convert already have a file:\n"
+            f"{listed}\n"
+            "Pass replace=True (--replace) to overwrite the files of those buildings. Other buildings' files are kept."
         )
 
 
@@ -290,12 +307,8 @@ def puma_by_bldg_id(release: ReleaseKey, state: str) -> dict[int, str | None]:
     )
     if not partition.exists():
         return {}
-    frame = (
-        pl.scan_parquet(str(partition / "*.parquet"), hive_partitioning=False)
-        .select("bldg_id", "puma")
-        .unique()
-        .collect()
-    )
+    building_list = pl.scan_parquet(str(partition / "*.parquet"), hive_partitioning=False)
+    frame = building_list.select("bldg_id", "puma").unique().collect()
     if frame["bldg_id"].n_unique() != frame.height:
         msg = (
             f"Some buildings of {release} in {state} are in more than one PUMA, so they cannot be sorted by PUMA. "
@@ -328,9 +341,17 @@ def convert_load_curves(  # noqa: C901
     `to="per_building"` it goes the other way, and the two columns the bulk layout adds
     (`in.puma`, `bsf_version`) are dropped, so the files match what bsf downloads.
 
-    The source folders are not changed. Each target folder is written under a temporary
-    name inside `release_dir` and moved into place when it is complete, so a conversion
-    that fails or is interrupted leaves the target as it was.
+    The source folders are not changed. Everything is first written under a temporary name
+    inside `release_dir`, so a conversion that fails or is interrupted leaves the target as
+    it was:
+
+    - A bulk folder is moved into place whole when it is complete. If the target already
+      holds data, the conversion stops, unless `replace` is given: then the new folder
+      takes the place of the old one.
+    - Per-building files are added to the target folder, next to the files already there.
+      If a building to convert already has a file, the conversion stops, unless `replace`
+      is given: then those buildings' files are overwritten. Other buildings' files are
+      never touched.
 
     Args:
         release_dir: The folder of one release, the one that holds `load_curve_hourly/`
@@ -349,8 +370,10 @@ def convert_load_curves(  # noqa: C901
             left empty unless this is given. Only with `to="bulk"`.
         rows_per_row_group: The most rows a row group may hold. Only with `to="bulk"`.
         rows_per_file: The most rows a file may hold. Only with `to="bulk"`.
-        replace: If a target folder already holds data, delete it and write the converted
-            data in its place. Without this, the conversion stops before writing anything.
+        replace: With `to="bulk"`, delete what a target folder already holds and write the
+            converted data in its place. With `to="per_building"`, overwrite the files of
+            the buildings being converted. Without this, the conversion stops before
+            writing anything if it finds such data.
         max_workers: How many files to work on at the same time. Defaults to 4. Each worker
             holds one row group in memory, and needs about 1.5 GB at the default sizes.
         on_progress: Called as the work advances with the target folder, the steps done and
@@ -361,7 +384,9 @@ def convert_load_curves(  # noqa: C901
         IDs that were found nowhere.
 
     Raises:
-        TargetNotEmptyError: If a target folder already holds data and `replace` is False.
+        TargetNotEmptyError: If a bulk target folder already holds data and `replace` is False.
+        BuildingsExistError: If buildings to convert already have a per-building file and
+            `replace` is False.
         ConversionError: If there is nothing to convert, a building is not in the
             release's building list, or the files of a folder don't have the same columns.
         ValueError: If an argument is not valid.
@@ -394,9 +419,8 @@ def convert_load_curves(  # noqa: C901
         source_layout = "per-building" if to == "bulk" else "bulk"
         msg = f"No {source_layout} load curves to convert were found in {release_dir}"
         raise ConversionError(msg)
-    occupied = [folder.target for folder in folders if _holds_data(folder.target)]
-    if occupied and not replace:
-        raise TargetNotEmptyError(occupied)
+    if not replace:
+        _stop_if_targets_hold_data(folders, to, wanted)
 
     converted: list[ConvertedFolder] = []
     found: set[int] = set()
@@ -421,7 +445,10 @@ def convert_load_curves(  # noqa: C901
             found |= written.bldg_ids
             if not written.bldg_ids:
                 continue
-            _move_into_place(new_dir, folder.target, scratch)
+            if to == "bulk":
+                _move_into_place(new_dir, folder.target, scratch)
+            else:
+                _move_files_into_place(new_dir, folder.target)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         result = ConvertedFolder(
@@ -680,7 +707,6 @@ def _write_as_per_building(
     with ThreadPoolExecutor(_FOOTER_THREADS) as executor:
         row_groups = list(executor.map(lambda path: int(pq.read_metadata(path).num_row_groups), paths))
     progress = _Progress(folder.target, sum(row_groups), on_progress)
-    upgrade_number = int(folder.upgrade)
     lock = threading.Lock()
     written: set[int] = set()
     stop = threading.Event()
@@ -692,7 +718,7 @@ def _write_as_per_building(
             for index in range(bulk_file.num_row_groups):
                 if stop.is_set():
                     raise _StoppedError  # noqa: TRY301
-                rows += _split_row_group(bulk_file, index, path, new_dir, upgrade_number, wanted, written, lock)
+                rows += _split_row_group(bulk_file, index, path, new_dir, folder.upgrade, wanted, written, lock)
                 progress.advance(1)
         except BaseException:
             stop.set()
@@ -710,7 +736,7 @@ def _split_row_group(
     index: int,
     path: Path,
     new_dir: Path,
-    upgrade_number: int,
+    upgrade: str,
     wanted: frozenset[int] | None,
     written: set[int],
     lock: threading.Lock,
@@ -732,8 +758,7 @@ def _split_row_group(
                 msg = f"Building {bldg_id} is in more than one row group (found again in {path}), so this is not a bulk folder bsf wrote"
                 raise ConversionError(msg)
             written.add(bldg_id)
-        # The name bsf gives a downloaded load curve file: <building ID>-<upgrade>.parquet
-        building.write_parquet(new_dir / f"{bldg_id}-{upgrade_number}.parquet")
+        building.write_parquet(new_dir / _per_building_name(bldg_id, upgrade))
     return frame.height
 
 
@@ -798,6 +823,51 @@ def _move_into_place(new_dir: Path, target: Path, scratch: Path) -> None:
         if had_data:
             os.rename(replaced, target)
         raise
+
+
+def _move_files_into_place(new_dir: Path, target: Path) -> None:
+    """Add the finished per-building files to the target folder. A file of the same name is overwritten."""
+    target.mkdir(parents=True, exist_ok=True)
+    for path in sorted(new_dir.iterdir()):
+        os.replace(path, target / path.name)
+
+
+def _stop_if_targets_hold_data(folders: Sequence["_Folder"], to: Layout, wanted: frozenset[int] | None) -> None:
+    """Raise if the conversion would overwrite data. Called before anything is written."""
+    occupied = [folder for folder in folders if _holds_data(folder.target)]
+    if to == "bulk":
+        if occupied:
+            raise TargetNotEmptyError([folder.target for folder in occupied])
+        return
+    # Per-building files are added next to the ones already there, so only the buildings
+    # that would be written matter.
+    existing: dict[Path, list[int]] = {}
+    for folder in occupied:
+        to_write = _bldg_ids_in_bulk(folder.source)
+        if wanted is not None:
+            to_write &= wanted
+        clashes = sorted(
+            bldg_id for bldg_id in to_write if (folder.target / _per_building_name(bldg_id, folder.upgrade)).exists()
+        )
+        if clashes:
+            existing[folder.target] = clashes
+    if existing:
+        raise BuildingsExistError(existing)
+
+
+def _bldg_ids_in_bulk(folder: Path) -> set[int]:
+    """The buildings a bulk folder holds, read from its `bldg_id` column alone."""
+
+    def ids_of(path: Path) -> list[int]:
+        return cast(list[int], pq.read_table(path, columns=["bldg_id"]).column("bldg_id").unique().to_pylist())
+
+    with ThreadPoolExecutor(_FOOTER_THREADS) as executor:
+        return {bldg_id for ids in executor.map(ids_of, sorted(folder.glob("*.parquet"))) for bldg_id in ids}
+
+
+def _per_building_name(bldg_id: int, upgrade: str) -> str:
+    """The name bsf gives a downloaded load curve file: <building ID>-<upgrade>.parquet."""
+    return f"{bldg_id}-{int(upgrade)}.parquet"
 
 
 def _holds_data(folder: Path) -> bool:

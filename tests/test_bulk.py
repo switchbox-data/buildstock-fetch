@@ -6,6 +6,7 @@ that ships with bsf.
 """
 
 import os
+import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from typer.testing import CliRunner
 
 from buildstock_fetch import bulk
 from buildstock_fetch.bulk import (
+    BuildingsExistError,
     BulkBuilding,
     ConversionError,
     TargetNotEmptyError,
@@ -333,9 +335,10 @@ def test_bulk_to_per_building_into_an_empty_folder(release_dir: Path, bulk_dir: 
 def test_bulk_to_per_building_for_a_list_of_buildings(release_dir: Path, bulk_dir: Path, bldg_ids: list[int]) -> None:
     per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
     original = read_folder(per_building)
+    shutil.rmtree(per_building)
     wanted = [bldg_ids[0], bldg_ids[17], bldg_ids[49]]
 
-    conversion = convert_load_curves(release_dir, "per_building", bldg_ids=[*wanted, 999_999_999], replace=True)
+    conversion = convert_load_curves(release_dir, "per_building", bldg_ids=[*wanted, 999_999_999])
 
     back = read_folder(per_building)
     assert sorted(back) == sorted(f"{bldg_id}-0.parquet" for bldg_id in wanted)
@@ -343,6 +346,99 @@ def test_bulk_to_per_building_for_a_list_of_buildings(release_dir: Path, bulk_di
         assert frame.equals(original[name])
     assert conversion.folders[0].buildings == 3
     assert conversion.bldg_ids_not_found == frozenset({999_999_999})
+
+
+def test_per_building_files_are_added_next_to_the_ones_already_there(
+    release_dir: Path, bulk_dir: Path, bldg_ids: list[int]
+) -> None:
+    per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
+    original = read_folder(per_building)
+    first_list, second_list = bldg_ids[:3], bldg_ids[3:6]
+    for bldg_id in first_list + second_list:
+        (per_building / f"{bldg_id}-0.parquet").unlink()
+    kept = {path.name: path.read_bytes() for path in per_building.iterdir()}
+    assert len(kept) == BUILDINGS - 6
+
+    # One list now and another later, with no --replace: neither touches what is already there.
+    convert_load_curves(release_dir, "per_building", bldg_ids=first_list)
+    convert_load_curves(release_dir, "per_building", bldg_ids=second_list)
+
+    back = read_folder(per_building)
+    assert back.keys() == original.keys()
+    for bldg_id in first_list + second_list:
+        assert back[f"{bldg_id}-0.parquet"].equals(original[f"{bldg_id}-0.parquet"])
+    assert {name: (per_building / name).read_bytes() for name in kept} == kept
+    assert scratch_folders(release_dir) == []
+
+
+def test_stops_before_writing_when_a_building_to_convert_already_has_a_file(
+    release_dir: Path, bulk_dir: Path, bldg_ids: list[int]
+) -> None:
+    per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
+    (per_building / f"{bldg_ids[0]}-0.parquet").unlink()
+    before = {path.name: path.read_bytes() for path in per_building.iterdir()}
+
+    # bldg_ids[0] has no file, but the two others do.
+    with pytest.raises(BuildingsExistError, match=r"2 building\(s\) to convert already have a file") as error:
+        convert_load_curves(release_dir, "per_building", bldg_ids=bldg_ids[:3])
+
+    assert error.value.existing == {per_building: bldg_ids[1:3]}
+    assert "Other buildings' files are kept" in str(error.value)
+    assert {path.name: path.read_bytes() for path in per_building.iterdir()} == before
+    assert scratch_folders(release_dir) == []
+
+    # The same goes for converting every building back.
+    with pytest.raises(BuildingsExistError, match=f"{BUILDINGS - 1} building"):
+        convert_load_curves(release_dir, "per_building")
+
+
+def test_replace_overwrites_only_the_buildings_being_converted(
+    release_dir: Path, bulk_dir: Path, bldg_ids: list[int]
+) -> None:
+    per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
+    original = read_folder(per_building)
+    wanted = bldg_ids[:3]
+    for bldg_id in wanted:
+        # Stand-ins for files that were changed after the bulk copy was made.
+        building_frame(bldg_id).head(2).write_parquet(per_building / f"{bldg_id}-0.parquet")
+    others = {
+        path.name: path.read_bytes()
+        for path in per_building.iterdir()
+        if path.name not in {f"{bldg_id}-0.parquet" for bldg_id in wanted}
+    }
+
+    conversion = convert_load_curves(release_dir, "per_building", bldg_ids=wanted, replace=True)
+
+    back = read_folder(per_building)
+    assert back.keys() == original.keys()
+    for bldg_id in wanted:
+        assert back[f"{bldg_id}-0.parquet"].equals(original[f"{bldg_id}-0.parquet"])
+    assert {name: (per_building / name).read_bytes() for name in others} == others
+    assert conversion.folders[0].buildings == 3
+
+
+def test_a_failure_while_writing_per_building_files_changes_nothing(
+    release_dir: Path, bulk_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
+    before = {path.name: path.read_bytes() for path in per_building.iterdir()}
+    split_row_group = bulk._split_row_group
+    calls = []
+
+    def fail_on_the_third_row_group(*args: object) -> int:
+        calls.append(args)
+        if len(calls) == 3:
+            msg = "disk full"
+            raise OSError(msg)
+        return split_row_group(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bulk, "_split_row_group", fail_on_the_third_row_group)
+
+    with pytest.raises(OSError, match="disk full"):
+        convert_load_curves(release_dir, "per_building", replace=True)
+
+    assert {path.name: path.read_bytes() for path in per_building.iterdir()} == before
+    assert scratch_folders(release_dir) == []
 
 
 def test_a_list_that_matches_no_building_writes_nothing(release_dir: Path, bulk_dir: Path) -> None:
@@ -642,9 +738,17 @@ def test_bsf_convert_to_bulk_and_back(release_dir: Path, bldg_ids: list[int]) ->
     )
 
     assert back.exit_code == 0, back.output
-    assert sorted(path.name for path in per_building.iterdir()) == sorted(f"{i}-0.parquet" for i in bldg_ids[:2])
+    # The two buildings' files are overwritten; the 48 others stay.
+    assert read_folder(per_building).keys() == original.keys()
     assert read_folder(per_building)[f"{bldg_ids[0]}-0.parquet"].equals(original[f"{bldg_ids[0]}-0.parquet"])
     assert "1 requested building(s) were not found: 42" in back.output
+
+    without_replace = runner.invoke(
+        app, ["convert", str(release_dir), "--to", "per_building", "--bldg_ids_file", str(ids_file)]
+    )
+
+    assert without_replace.exit_code == 1
+    assert "2 building(s) to convert already have a file" in without_replace.output
 
 
 def test_bsf_convert_exits_1_and_says_why_when_the_target_holds_data(release_dir: Path, bulk_dir: Path) -> None:

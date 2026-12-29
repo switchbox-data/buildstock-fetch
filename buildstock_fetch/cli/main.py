@@ -23,6 +23,7 @@ from buildstock_fetch.building_ import Building
 from buildstock_fetch.bulk import (
     DEFAULT_ROWS_PER_FILE,
     DEFAULT_ROWS_PER_ROW_GROUP,
+    BuildingsExistError,
     Conversion,
     ConversionError,
     Layout,
@@ -340,7 +341,13 @@ def convert(
     ] = DEFAULT_ROWS_PER_FILE,
     replace: Annotated[
         bool,
-        typer.Option("--replace", help="Delete what a target folder already holds, and write the converted data there"),
+        typer.Option(
+            "--replace",
+            help=(
+                "With --to bulk: delete what a target folder already holds, and write the converted data there. "
+                "With --to per_building: overwrite the files of the buildings being converted"
+            ),
+        ),
     ] = False,
     workers: Annotated[
         int | None,
@@ -392,7 +399,7 @@ def convert(
                 max_workers=workers,
                 on_progress=show_progress,
             )
-        except (TargetNotEmptyError, ConversionError, ValueError) as error:
+        except (TargetNotEmptyError, BuildingsExistError, ConversionError, ValueError) as error:
             progress.stop()
             console.print(str(error), style="red", markup=False, highlight=False)
             raise typer.Exit(1) from None

@@ -415,7 +415,7 @@ bsf convert ./data/res_2024_amy2018_2 --to per_building --bldg_ids_file my_build
 | `--bldg_ids_file`, `-b` | With `--to per_building`: only write these buildings. Same file formats as for a download |
 | `--rows_per_row_group` | With `--to bulk`: the most rows in a row group. Default 560,640 |
 | `--rows_per_file` | With `--to bulk`: the most rows in a file. Default 2,242,560 |
-| `--replace` | Delete what a target folder already holds, and write the converted data in its place |
+| `--replace` | With `--to bulk`: delete what a target folder already holds, and write the converted data in its place. With `--to per_building`: overwrite the files of the buildings being converted |
 | `--workers` | Number of files to work on at the same time. Default 4 |
 
 The same conversion from Python:
@@ -436,8 +436,10 @@ for folder in conversion.folders:
 
 ### What to know before converting
 
-- **Existing data is never overwritten by accident.** If a target folder already holds data, the conversion stops before writing anything. With `--replace`, everything in that folder is deleted and replaced, including, for per-building files, buildings that are not part of this conversion.
-- **A conversion that fails or is interrupted leaves the target as it was.** Each folder is written under a temporary name (`.bsf-convert-...` inside the release folder) and moved into place when it is complete. If the process is killed outright, that temporary folder can be left behind; it is safe to delete.
+- **Existing data is never overwritten by accident.** The conversion checks before it writes anything, and stops if it would overwrite data:
+    - *To bulk:* it stops if the bulk folder already holds data. With `--replace`, the new folder takes the place of the old one.
+    - *To per-building:* files are added next to the ones already there, so you can convert one list of buildings now and another later. It stops only if a building it would write already has a file. With `--replace`, those buildings' files are overwritten; other buildings' files are never touched.
+- **A conversion that fails or is interrupted leaves the target as it was.** Everything is first written under a temporary name (`.bsf-convert-...` inside the release folder) and moved into place when it is complete. If the process is killed outright, that temporary folder can be left behind; it is safe to delete.
 - **Disk space.** The source files stay, so the conversion needs room for a second copy of what it converts.
 - **Memory and time.** Each worker holds one row group in memory and needs about 1.5 GB at the default sizes. Converting Rhode Island's hourly curves (1,911 buildings, 2.9 GB) on a 10-core laptop took 12 seconds and peaked at 6.6 GB with the default 4 workers, and 32 seconds and 2.4 GB with `--workers 1`.
 - **PUMAs come from the release's building list** that ships with `bsf`. A building that is not in that list for its state stops the conversion. If your folder has another name than the release, for example a copy you adjusted, pass `--release`.
