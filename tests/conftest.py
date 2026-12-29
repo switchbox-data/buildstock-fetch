@@ -2,10 +2,13 @@
 
 import functools
 import io
-from collections.abc import Collection
+import logging
+import uuid
+from collections.abc import Collection, Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import httpx
 import polars as pl
@@ -17,6 +20,43 @@ from buildstock_fetch.building_ import Building
 from buildstock_fetch.constants import LOAD_CURVE_COLUMN_AGGREGATION, OEDI_WEB_URL
 from buildstock_fetch.main import fetch_bldg_data, fetch_bldg_ids
 from buildstock_fetch.types import ReleaseKey
+
+
+@pytest.fixture(scope="module")
+def s3() -> Iterator[Any]:
+    """A fake S3 server. pyarrow, botocore and Polars are pointed at it through the environment."""
+    moto_server = pytest.importorskip("moto.server", reason="the S3 tests need moto: install the 'test' extra")
+    import botocore.session
+
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)  # it logs every request otherwise
+    server = moto_server.ThreadedMotoServer(port=0, verbose=False)
+    server.start()
+    host, port = server.get_host_and_port()
+    environment = pytest.MonkeyPatch()
+    environment.setenv("AWS_ENDPOINT_URL", f"http://{host}:{port}")
+    environment.setenv("AWS_ACCESS_KEY_ID", "testing")
+    environment.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    environment.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    environment.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    # Polars only talks to a server without TLS when told it may.
+    environment.setenv("AWS_ALLOW_HTTP", "true")
+    for name in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"):
+        environment.delenv(name, raising=False)
+    try:
+        yield botocore.session.get_session().create_client("s3")
+    finally:
+        environment.undo()
+        server.stop()
+
+
+@pytest.fixture
+def bucket(s3: Any) -> str:
+    name = f"bsf-test-{uuid.uuid4().hex[:12]}"
+    s3.create_bucket(Bucket=name)
+    # With versioning on, every write gives the object a new version ID. That is how the
+    # tests tell an object that was written again from one that was left alone.
+    s3.put_bucket_versioning(Bucket=name, VersioningConfiguration={"Status": "Enabled"})
+    return name
 
 
 class FakeOEDI:

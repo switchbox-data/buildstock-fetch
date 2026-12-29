@@ -520,8 +520,28 @@ class _LocalStore:
         folder = self._path(path)
         return sorted(child.name for child in folder.iterdir() if child.is_file()) if folder.is_dir() else []
 
+    def has_files(self, path: str) -> bool:
+        folder = self._path(path)
+        return folder.is_dir() and any(child.is_file() for child in folder.iterdir())
+
+    def file_sizes(self, folder: str, names: Collection[str] | None = None) -> dict[str, int]:
+        """The size in bytes of the files of a folder that exist: all of them, or the ones named."""
+        target = self._path(folder)
+        if names is None:
+            return {name: (target / name).stat().st_size for name in self.files(folder)}
+        sizes = {}
+        for name in names:
+            with contextlib.suppress(FileNotFoundError):
+                sizes[name] = (target / name).stat().st_size
+        return sizes
+
     def read_bytes(self, path: str) -> bytes:
         return self._path(path).read_bytes()
+
+    def read_range(self, path: str, start: int, length: int) -> bytes:
+        with self._path(path).open("rb") as source:
+            source.seek(start)
+            return source.read(length)
 
     def read_metadata(self, path: str) -> Any:
         return pq.read_metadata(self._path(path))
@@ -644,9 +664,47 @@ class _S3Store:
     def files(self, path: str) -> list[str]:
         return list(self._list(path)[1])
 
+    def has_files(self, path: str) -> bool:
+        """In S3 a folder only shows up in a listing because it holds files, so one that was listed has them."""
+        return True
+
+    def file_sizes(self, folder: str, names: Collection[str] | None = None) -> dict[str, int]:
+        """The size in bytes of the files of a folder that exist: all of them, or the ones named."""
+        if names is None or len(names) > _S3_MOST_FILES_TO_ASK_FOR_ONE_BY_ONE:
+            # Listing returns 1,000 files per request, which is cheaper than one request per file.
+            listed = self._list(folder)[1]
+            return listed if names is None else {name: listed[name] for name in names if name in listed}
+
+        def size(name: str) -> int | None:
+            try:
+                found = self._client.head_object(Bucket=self._bucket, Key=self._key(_join(folder, name)))
+            except botocore.exceptions.ClientError as error:
+                if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                    return None
+                raise
+            return int(found["ContentLength"])
+
+        if not names:
+            return {}
+        ordered = list(names)
+        # Each thread opens a connection, which takes about as long as 10 of these requests,
+        # so a short list is quicker with few threads.
+        threads = min(len(ordered), self.io_threads, max(16, len(ordered) // 20))
+        with _s3_errors(), ThreadPoolExecutor(threads) as executor:
+            sizes = list(executor.map(size, ordered))
+        return {name: found for name, found in zip(ordered, sizes, strict=True) if found is not None}
+
     def read_bytes(self, path: str) -> bytes:
         with self._filesystem.open_input_file(self._arrow_path(path)) as source:
             return cast(bytes, source.read())
+
+    def read_range(self, path: str, start: int, length: int) -> bytes:
+        """Read part of a file, in one request."""
+        with _s3_errors():
+            found = self._client.get_object(
+                Bucket=self._bucket, Key=self._key(path), Range=f"bytes={start}-{start + length - 1}"
+            )
+            return cast(bytes, found["Body"].read())
 
     def read_metadata(self, path: str) -> Any:
         return pq.read_metadata(self._arrow_path(path), filesystem=self._filesystem)
@@ -734,6 +792,7 @@ _Store = _LocalStore | _S3Store
 _BULK_PARQUET_OPTIONS: dict[str, Any] = {"compression": "zstd", "compression_level": 3}
 _S3_DELETE_BATCH = 1000  # the most keys S3 deletes in one request
 _S3_COPY_LIMIT = 5 * 1024**3  # the largest object S3 copies in one request
+_S3_MOST_FILES_TO_ASK_FOR_ONE_BY_ONE = 2000  # above this, list the folder to learn which files exist
 
 
 def _open_store(location: Location) -> _Store:
