@@ -23,6 +23,7 @@ dependencies = [
   "polars>=0.20.0",
   "tomli>=2.0.0",
   "botocore>=1.33.0",
+  "pyarrow>=14.0.1",
   "typedload>=2.39",
   "httpx>=0.28.1",
   "aiofiles>=25.1.0",
@@ -46,7 +47,16 @@ bsf = "buildstock_fetch.cli.main:app"
 
 [project.optional-dependencies]
 # Core testing dependencies
-test = ["pytest>=7.2.0", "pytest-asyncio>=1.3.0", "pytest-recording>=0.13.4"]
+test = [
+  "pytest>=7.2.0",
+  "pytest-asyncio>=1.3.0",
+  "pytest-recording>=0.13.4",
+  # A fake S3 server, for the tests of bsf convert on S3. moto's own "server" extra
+  # installs what every AWS service needs; S3 only needs flask.
+  "moto[s3]>=5.0.0",
+  "flask>=2.0.0",
+  "flask-cors>=4.0.0",
+]
 
 # Documentation dependencies
 docs = [
@@ -71,7 +81,6 @@ dev-utils = [
   "requests>=2.32.3",
   "boto3>=1.33.0",
   "botocore>=1.33.0",
-  "pyarrow>=14.0.1",
   "numpy>=1.26.4",
   "scikit-learn>=1.6.1",
   "awscli>=1.32.0",
@@ -197,6 +206,9 @@ exclude = ["utils", "\\.venv"]
 per_rule_ignores.DEP002 = [
   # Testing framework
   "pytest",
+  "moto",
+  "flask",
+  "flask-cors",
   # Documentation tools
   "mkdocs",
   "mkdocs-material",
@@ -215,7 +227,6 @@ per_rule_ignores.DEP002 = [
   "requests",
   "boto3",
   "botocore",
-  "pyarrow",
   "numpy",
   "scikit-learn",
   "awscli",

@@ -15,10 +15,22 @@ import typer
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.panel import Panel
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, TaskID, TextColumn, TimeElapsedColumn
 from rich.table import Table
 from typing_extensions import Never
 
 from buildstock_fetch.building_ import Building
+from buildstock_fetch.bulk import (
+    DEFAULT_ROWS_PER_FILE,
+    DEFAULT_ROWS_PER_ROW_GROUP,
+    BuildingsExistError,
+    Conversion,
+    ConversionError,
+    Layout,
+    Location,
+    TargetNotEmptyError,
+    convert_load_curves,
+)
 from buildstock_fetch.main import fetch_bldg_data
 from buildstock_fetch.main_new import DEFAULT_MAX_TASKS, list_buildings
 from buildstock_fetch.releases import RELEASES, BuildstockReleases
@@ -70,8 +82,9 @@ class BuildingsGroup(NamedTuple):
 LogLevelStr = Literal["critical", "error", "warning", "info", "debug"]
 
 
-@app.command()
+@app.callback(invoke_without_command=True)
 def main(  # noqa: C901
+    ctx: typer.Context,
     _: Annotated[bool | None, typer.Option("--version", callback=_show_app_version)] = None,
     product: Annotated[ResCom | None, typer.Option("--product", "-p", help='"resstock" or "comstock"')] = None,
     release_year: Annotated[
@@ -150,6 +163,10 @@ def main(  # noqa: C901
         "debug": logging.DEBUG,
     }
     logging.basicConfig(level=log_levels[loglevel], handlers=[RichHandler()])
+
+    if ctx.invoked_subcommand is not None:
+        # A subcommand such as `bsf convert` was given: it does the work, not the download below.
+        return
 
     states = _parse_and_validate_states(states_raw) if states_raw else None
     file_types = _parse_and_validate_file_types(file_types_raw) if file_types_raw else None
@@ -246,6 +263,172 @@ def main(  # noqa: C901
     if failed:
         # A script that runs bsf has only the exit code to tell that files are missing.
         raise typer.Exit(1)
+
+
+@app.command("convert")
+def convert(
+    release_directory: Annotated[
+        str,
+        typer.Argument(
+            help='The folder of one release, which holds "load_curve_hourly" and the other file types: e.g. "data/res_2024_amy2018_2", or "s3://my-bucket/data/res_2024_amy2018_2"',
+        ),
+    ],
+    to: Annotated[
+        Layout,
+        typer.Option(
+            "--to",
+            help='The layout to write: "bulk" (a few large files, sorted by PUMA) or "per_building" (one file per building)',
+        ),
+    ] = "bulk",
+    release: Annotated[
+        str | None,
+        typer.Option(
+            "--release",
+            help="The bsf release the load curves came from, e.g. res_2024_amy2018_2. Needed when the folder is not named after it",
+        ),
+    ] = None,
+    file_types_raw: Annotated[
+        str | None,
+        typer.Option(
+            "--file_type",
+            "-f",
+            help="Load curve types to convert (multiple can be provided, inside quotes and separated by spaces). Default: all found",
+        ),
+    ] = None,
+    states_raw: Annotated[
+        str | None,
+        typer.Option(
+            "--states",
+            "-st",
+            help="States to convert (multiple can be provided, inside quotes and separated by spaces). Default: all found",
+        ),
+    ] = None,
+    upgrade_id_raw: Annotated[
+        str | None,
+        typer.Option(
+            "--upgrade_id",
+            "-u",
+            help="Upgrade IDs to convert (multiple can be provided, inside quotes and separated by spaces). Default: all found",
+        ),
+    ] = None,
+    bldg_ids_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--bldg_ids_file",
+            "-b",
+            help=(
+                "With --to per_building, only write these building IDs: a CSV or Parquet file with a"
+                " 'bldg_id' column, or a text file with one ID per line"
+            ),
+            exists=True,
+            dir_okay=False,
+            readable=True,
+        ),
+    ] = None,
+    bsf_version: Annotated[
+        str | None,
+        typer.Option(
+            "--bsf_version",
+            help="With --to bulk, the bsf version that downloaded the files, e.g. 1.6.7. Left empty if not given",
+        ),
+    ] = None,
+    rows_per_row_group: Annotated[
+        int, typer.Option("--rows_per_row_group", help="With --to bulk, the most rows in a row group", min=1)
+    ] = DEFAULT_ROWS_PER_ROW_GROUP,
+    rows_per_file: Annotated[
+        int, typer.Option("--rows_per_file", help="With --to bulk, the most rows in a file", min=1)
+    ] = DEFAULT_ROWS_PER_FILE,
+    replace: Annotated[
+        bool,
+        typer.Option(
+            "--replace",
+            help=(
+                "With --to bulk: delete what a target folder already holds, and write the converted data there. "
+                "With --to per_building: overwrite the files of the buildings being converted"
+            ),
+        ),
+    ] = False,
+    workers: Annotated[
+        int | None,
+        typer.Option(
+            "--workers",
+            help="Number of files to work on at the same time. Each needs about 1.5 GB of memory at the default sizes. Default: 4",
+            min=1,
+        ),
+    ] = None,
+) -> None:
+    """Convert load curves already downloaded between the per-building and the bulk layout, on disk or in S3.
+
+    The bulk layout holds each state and upgrade in a few large files, sorted by PUMA.
+
+    It is written to a folder next to the per-building one: load_curve_hourly_bulk next to load_curve_hourly.
+
+    The source files are left as they are.
+    """
+    columns = (
+        TextColumn("{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TextColumn("{task.fields[unit]}"),
+        TimeElapsedColumn(),
+    )
+    unit = "buildings" if to == "bulk" else "row groups"
+    with Progress(*columns, console=console) as progress:
+        tasks: dict[Location, TaskID] = {}
+
+        def show_progress(folder: Location, done: int, total: int) -> None:
+            if folder not in tasks:
+                # The last three parts: file type, state and upgrade.
+                label = "/".join(re.split(r"[/\\]", str(folder).rstrip("/\\"))[-3:])
+                tasks[folder] = progress.add_task(label, total=total, unit=unit)
+            progress.update(tasks[folder], completed=done)
+
+        try:
+            conversion = convert_load_curves(
+                release_directory,
+                to,
+                release=release,
+                file_types=re.split(" +", file_types_raw.strip()) if file_types_raw else None,
+                states=_parse_and_validate_states(states_raw) if states_raw else None,
+                upgrades=_parse_and_validate_upgrade_ids(upgrade_id_raw) if upgrade_id_raw else None,
+                bldg_ids=read_bldg_ids_file(bldg_ids_file) if bldg_ids_file is not None else None,
+                bsf_version=bsf_version,
+                rows_per_row_group=rows_per_row_group,
+                rows_per_file=rows_per_file,
+                replace=replace,
+                max_workers=workers,
+                on_progress=show_progress,
+            )
+        except (TargetNotEmptyError, BuildingsExistError, ConversionError, ValueError, OSError) as error:
+            # OSError covers a file that can't be read or written, on disk or in S3.
+            progress.stop()
+            console.print(str(error), style="red", markup=False, highlight=False)
+            raise typer.Exit(1) from None
+    display_conversion_summary(conversion, to)
+
+
+def display_conversion_summary(conversion: Conversion, to: Layout) -> None:
+    table = Table(title="Converted to the bulk layout" if to == "bulk" else "Converted to per-building files")
+    for heading in ("File type", "State", "Upgrade", "Buildings", "Files"):
+        table.add_column(heading)
+    for folder in conversion.folders:
+        table.add_row(folder.file_type, folder.state, folder.upgrade, str(folder.buildings), str(folder.files))
+    console.print(table)
+    if conversion.folders:
+        console.print("Written to:")
+    for folder in conversion.folders:
+        console.print(f"  {folder.target}", markup=False, highlight=False, soft_wrap=True)
+    if not conversion.folders:
+        console.print("[yellow]None of the requested buildings were found, so nothing was written.[/yellow]")
+    not_found = sorted(conversion.bldg_ids_not_found)
+    if not_found:
+        shown = ", ".join(str(bldg_id) for bldg_id in not_found[:MAX_FAILED_DOWNLOADS_LISTED])
+        more = (
+            f" and {len(not_found) - MAX_FAILED_DOWNLOADS_LISTED} more"
+            if len(not_found) > MAX_FAILED_DOWNLOADS_LISTED
+            else ""
+        )
+        console.print(f"[yellow]{len(not_found)} requested building(s) were not found: {shown}{more}[/yellow]")
 
 
 @contextlib.contextmanager
