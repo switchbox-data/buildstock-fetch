@@ -12,6 +12,7 @@ A Python CLI tool for downloading building energy simulation data from the Natio
 - [Quick Start](#quick-start)
 - [Usage Examples](#usage-examples)
 - [Command Line Interface](#command-line-interface)
+- [Reading downloaded data](#reading-downloaded-data)
 - [Bulk layout for load curves](#bulk-layout-for-load-curves)
 
 ## Background
@@ -27,6 +28,7 @@ The simulations output [end-use load profiles](https://www.nrel.gov/buildings/en
 - **Comprehensive Data Access**: Download physical building characteristics, load and occupancy schedules, simulated load curves, and weather files.
 - **Flexible Selection**: Choose specific states, upgrade scenarios, and building types.
 - **Organized Output**: Structured file organization by release version, state, and building type.
+- **One Way to Read It Back**: `BuildStockRead` reads the downloaded metadata and load curves, from disk or S3, without you needing to know how the files are laid out.
 
 ## Data source
 
@@ -168,6 +170,8 @@ output_directory/
             └── bldgid2_file
             └── ...
 ```
+
+To read the metadata and load curves back, use `BuildStockRead` rather than these paths: see [Reading downloaded data](#reading-downloaded-data).
 
 ## Usage Examples
 
@@ -363,6 +367,46 @@ The `bsf` command prints the same two lists as counts, and exits with code 1 if 
 
 `fetch_bldg_data` works in a Jupyter notebook as it does in a script. Interrupting the cell stops the download.
 
+## Reading downloaded data
+
+`BuildStockRead` is the main interface for reading what `bsf` downloads. Use it for metadata and load curves, instead of opening the Parquet files by path with Polars, pandas or DuckDB.
+
+```python
+from buildstock_fetch.read import BuildStockRead
+
+# The folder given to bsf as --output_directory, on disk or in S3, and the release that was downloaded
+bsr = BuildStockRead("./data", "res_2024_amy2018_2", states="NY")
+
+metadata = bsr.read_metadata(upgrades="0").collect()
+curves = bsr.read_load_curve_hourly(
+    upgrades=["0", "4"],
+    building_ids=[101, 105, 230],
+    columns=["bldg_id", "timestamp", "out.electricity.total.energy_consumption"],
+).collect()
+```
+
+Every read returns a Polars `LazyFrame`, so nothing is read until you call `.collect()`.
+
+| Method | Reads |
+|--------|-------|
+| `read_metadata` | Building characteristics |
+| `read_load_curve_15min`, `read_load_curve_hourly`, `read_load_curve_daily`, `read_load_curve_monthly` | Load curves, from per-building files or the [bulk layout](#bulk-layout-for-load-curves) |
+| `read_load_curve_annual` | Annual load curves |
+| `read_parquets` | Any of the above, with the file type given as an argument |
+
+Reading through `BuildStockRead` matters because where and how the files are stored is `bsf`'s business, and it changes:
+
+- **Load curves have two layouts.** A folder can hold one file per building, the bulk layout, or both. `BuildStockRead` finds both and reads the one that is faster for the buildings you ask for: see [Reading either layout](#reading-either-layout). Code that opens `load_curve_hourly/state=NY/upgrade=00/*.parquet` itself sees only one of them, and finds no files in a folder that is stored in the bulk layout only.
+- **The same rows and columns come back whichever layout is read**, with `state` and `upgrade` added as columns.
+- **Upgrades are checked.** Asking for an upgrade that the release doesn't have, or that isn't downloaded for every state you named, raises an error that names the upgrade and lists the ones that are there.
+- **Metadata of upgrade 0 has fewer columns than the other upgrades.** `read_metadata` puts them in one table and leaves the missing values empty.
+- **The same code reads a folder on your disk and a folder in S3.**
+- **`sample_n` and `random` pick a sample of buildings once**, and every read of that reader returns those buildings.
+
+HPXML files, schedules and weather files are not tables, and `BuildStockRead` does not read them. Open those by their path: see [Output Structure](#output-structure).
+
+To combine several upgrades into adoption scenarios over time, use `MixedUpgradeScenario`, which reads through `BuildStockRead`: see [Mixed Upgrade Scenarios](mixed_upgrades.md).
+
 ## Bulk layout for load curves
 
 `bsf` downloads load curves as one Parquet file per building. That is slow to read when you need many buildings, most of all from S3, because every file costs at least one request. The bulk layout holds the same rows in a few large files, sorted by PUMA, in a folder of its own next to the per-building one:
@@ -387,7 +431,7 @@ In the bulk layout:
 
 It covers the four load curve types that `bsf` writes one file per building: `load_curve_15min`, `load_curve_hourly`, `load_curve_daily` and `load_curve_monthly`.
 
-A download still writes per-building files, and `BuildStockRead` still reads only those. For now, the bulk layout is made by converting a folder you already have.
+A download still writes per-building files. For now, the bulk layout is made by converting a folder you already have. `BuildStockRead` reads either layout, and where both are stored it reads the one that is faster for the buildings you ask for: see [Reading either layout](#reading-either-layout).
 
 ### Converting a folder
 
@@ -461,3 +505,112 @@ Give `bsf convert` an `s3://` location and it reads the files from the bucket an
 - **Going back to per-building files drops `in.puma` and `bsf_version`,** so the files have the same columns as the ones `bsf` downloads and can share a folder with them.
 - **All files of a folder must have the same columns.** If they don't, for example because they were downloaded with different `bsf` versions, the conversion stops and names the columns that differ.
 - **ComStock releases that list a building once per county** (`com_2024_amy2018_2` and the 2025 releases) are not covered, because such a building has more than one PUMA.
+
+### Reading either layout
+
+`BuildStockRead` finds load curves in both folders. You don't say which layout to read:
+
+```python
+from buildstock_fetch.read import BuildStockRead
+
+bsr = BuildStockRead("s3://my-bucket/data", "res_2024_amy2018_2", states="NY")
+curves = bsr.read_load_curve_hourly(
+    upgrades="0",
+    building_ids=my_buildings,
+    columns=["bldg_id", "timestamp", "out.electricity.total.energy_consumption"],
+)
+```
+
+The rows and the columns are the same whichever layout is read, and `state` and `upgrade` are added as before. `in.puma` and `bsf_version` are left out unless you name them in `columns`, which reads the bulk layout. The order of the rows is not the same: sort if it matters.
+
+Which layout is read is decided for each state and upgrade:
+
+| What is stored | No building list | A building list, or `sample_n` |
+|----------------|------------------|--------------------------------|
+| Per-building files only | Per-building files | The listed buildings' files, by name |
+| Bulk layout only | Bulk layout | Bulk layout, and a [warning](#when-per-building-files-are-missing) if per-building files would be much faster |
+| Both | Bulk layout | Whichever has the lower estimate |
+
+An upgrade counts as available when either layout holds it.
+
+Give the columns you need as `columns=`, not with `.select()` afterwards. The estimate counts the columns given there, and counts every column when there are none, which makes the bulk layout look far more expensive than it is.
+
+#### How the reader chooses a layout
+
+Neither layout is faster for every read. Per-building files cost a few requests per building, however the buildings are spread. The bulk layout costs few requests, but a row group is downloaded whole, with the 63 buildings you didn't ask for. So what matters is where the listed buildings sit in the files. For each layout the reader estimates
+
+```
+seconds = bytes to download ÷ download speed  +  requests ÷ 10 × seconds per request
+```
+
+and reads the layout with the lower estimate. About 10 requests are under way at a time, hence the ÷ 10.
+
+- **Bulk layout.** The reader looks up the PUMA of every listed building in the building list that ships with `bsf`, and filters "this PUMA and these buildings, or that PUMA and those buildings". From the footers of the bulk files it works out which row groups that filter leaves, with the rule Polars itself uses to skip row groups. The bytes are those row groups' selected columns; the requests are a few per file and per row group.
+- **Per-building files.** The reader asks S3 for the size of each listed building's file. The bytes are the selected columns of those files; the requests are four or five per file: its size, its footer in two reads, and its data.
+
+No data is downloaded to decide. The footers are read once per reader and kept. Polars only decompresses the rows that pass the filter, which are the same rows in both layouts, so the estimate counts downloading only.
+
+For example, take 230 of New York's 33,790 buildings and five columns, read from a laptop at 12 MB per second and 90 ms per request:
+
+| The 230 buildings are | Bulk layout | Per-building files | Read |
+|-----------------------|-------------|--------------------|------|
+| All in one PUMA | 2 files, 5 row groups, 13 MB: about 1 s | 230 files, 22 MB: about 12 s | Bulk layout |
+| Scattered across the state | 115 files, 201 row groups, 529 MB: about 51 s | 230 files, 22 MB: about 12 s | Per-building files |
+
+For a list scattered across New York, the estimate changes over to the bulk layout at about these sizes:
+
+| Connection | A few columns | All 142 columns |
+|------------|---------------|-----------------|
+| EC2 in the bucket's region (400 MB per second, 15 ms per request) | 450 buildings | 13,500 buildings |
+| Laptop (12 MB per second, 90 ms per request) | 2,400 buildings | 25,500 buildings |
+
+These numbers come from the estimate, for a made-up state with the size and layout of New York's hourly load curves. What has been checked against real reads:
+
+- The row groups, the requests and the bytes the estimate counts match what Polars does, for both layouts. The tests check this.
+- For per-building files read from S3 on a laptop, the estimate was within a quarter of the real time for reads of 60 to 120 files, and it was 0.6 s under on a read of 12 files that took 1.3 s.
+- Reads of the bulk layout from S3 have not been timed against the estimate yet.
+
+On a disk both layouts read in well under a second for a few hundred buildings, and the estimate, which counts downloading, is not a good guide to the small differences there.
+
+The reader logs each choice at `INFO` level, with both estimates, and keeps the choices of the last read in `bsr.last_layout_choices`:
+
+```
+load_curve_hourly, NY, upgrade 0: reading the bulk layout. It has the lower estimate for these 230 buildings. Bulk layout: about 1 s (2 files, 16 requests, 13 MB). Per-building files: about 12 s (230 files, 1,149 requests, 22 MB).
+```
+
+Two things the choice relies on:
+
+- **The two folders hold the same buildings.** If a listed building that the building list puts in the state has no per-building file, the bulk layout is read. Every listed building that is stored in the layout that is read is returned; the building list is only used to find buildings faster.
+- **A bulk folder stores each building under the PUMA the building list gives it.** `bsf convert` does. For a folder written with other PUMAs by `write_bulk_load_curves`, the reader notices and filters by building ID alone, which skips far fewer row groups.
+
+#### Settings
+
+| Argument | Where | What it does |
+|----------|-------|--------------|
+| `layout` | `read_load_curve_*`, `read_parquets` | `"auto"` (the default) chooses. `"bulk"` or `"per_building"` reads that layout, and raises `LayoutNotFoundError` where it isn't stored |
+| `columns` | `read_load_curve_*`, `read_parquets` | The columns to return, in this order. They are what the estimate counts |
+| `download_mb_per_second` | `BuildStockRead(...)` | The download speed to assume, in megabytes per second. A 130 Mbps connection is about 16 |
+| `seconds_per_request` | `BuildStockRead(...)` | The time one request takes |
+
+When you don't give the last two, the reader measures them the first time a choice depends on them, from one bulk file: it opens eight connections, makes three small requests one after the other, then eight downloads of 1 MB at the same time. That takes one to two seconds from a laptop and is done once per reader. Give them when you already know your connection, or to see what the reader would choose elsewhere:
+
+```python
+on_ec2 = BuildStockRead(data_path, release, states="NY", download_mb_per_second=400, seconds_per_request=0.015)
+```
+
+The first read of a state and upgrade from S3 also reads the footers of its bulk files and asks for the sizes of the listed per-building files. From a laptop that took 1 to 2 seconds for 170 buildings.
+
+#### When per-building files are missing
+
+When only the bulk layout is stored, the reader still estimates what per-building files would take. If they would take less than half the time and save at least 30 seconds, it warns (`PerBuildingFilesFasterWarning`), reads the bulk layout anyway, and prints two commands that get per-building files for the listed buildings:
+
+```
+load_curve_hourly, NY, upgrade 0: only the bulk layout is stored, and per-building files would be much faster for these 230 buildings. Bulk layout: about 51 s (115 files, 747 requests, 529 MB). Per-building files: about 12 s (230 files, 1,149 requests, 22 MB).
+To get per-building files for them, save their IDs in a file with one ID per line (here bldg_ids.txt), then either write them from the bulk layout:
+  bsf convert s3://my-bucket/data/res_2024_amy2018_2 --to per_building --file_type load_curve_hourly --states NY --upgrade_id 0 --bldg_ids_file bldg_ids.txt
+or download them from NREL again to a folder on your disk, and copy them to the bucket:
+  bsf --product resstock --release_year 2024 --weather_file amy2018 --release_version 2 --file_type load_curve_hourly --states NY --upgrade_id 0 --bldg_ids_file bldg_ids.txt --output_directory ./data
+  aws s3 sync ./data/res_2024_amy2018_2/load_curve_hourly/state=NY/upgrade=00/ s3://my-bucket/data/res_2024_amy2018_2/load_curve_hourly/state=NY/upgrade=00/
+```
+
+Nothing is downloaded or converted for you. A list of buildings can also be given to `bsf convert` as a CSV or Parquet file with a `bldg_id` column. The two thresholds keep the warning for reads where it pays: half the time rules out near ties, where the estimate isn't precise enough to tell, and 30 seconds rules out short reads, where converting would take longer than it saves.
