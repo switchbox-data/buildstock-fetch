@@ -5,9 +5,7 @@ account and no network. The per-building files are the made-up ones of test_bulk
 """
 
 import io
-import logging
 import uuid
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -29,34 +27,11 @@ from buildstock_fetch.bulk import (
 from buildstock_fetch.cli.main import app
 from tests.test_bulk import BUILDINGS, RELEASE, ROWS, SMALL_SIZES, STATE, building_frame, write_per_building
 
-moto_server = pytest.importorskip("moto.server", reason="the S3 tests need moto: install the 'test' extra")
+# The fake S3 server (the `s3` and `bucket` fixtures) is in conftest.py.
+pytest.importorskip("moto.server", reason="the S3 tests need moto: install the 'test' extra")
 
 PER_BUILDING = f"load_curve_hourly/state={STATE}/upgrade=00"
 BULK = f"load_curve_hourly_bulk/state={STATE}/upgrade=00"
-
-
-@pytest.fixture(scope="module")
-def s3() -> Iterator[Any]:
-    """A fake S3 server. Both pyarrow and botocore are pointed at it through the environment."""
-    import botocore.session
-
-    logging.getLogger("werkzeug").setLevel(logging.WARNING)  # it logs every request otherwise
-    server = moto_server.ThreadedMotoServer(port=0, verbose=False)
-    server.start()
-    host, port = server.get_host_and_port()
-    environment = pytest.MonkeyPatch()
-    environment.setenv("AWS_ENDPOINT_URL", f"http://{host}:{port}")
-    environment.setenv("AWS_ACCESS_KEY_ID", "testing")
-    environment.setenv("AWS_SECRET_ACCESS_KEY", "testing")
-    environment.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    environment.setenv("AWS_EC2_METADATA_DISABLED", "true")
-    for name in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"):
-        environment.delenv(name, raising=False)
-    try:
-        yield botocore.session.get_session().create_client("s3")
-    finally:
-        environment.undo()
-        server.stop()
 
 
 @pytest.fixture(scope="module")
@@ -71,16 +46,6 @@ def local_release(tmp_path_factory: pytest.TempPathFactory, bldg_ids: list[int])
     write_per_building(folder, bldg_ids)
     convert_load_curves(folder, "bulk", **SMALL_SIZES)
     return folder
-
-
-@pytest.fixture
-def bucket(s3: Any) -> str:
-    name = f"bsf-test-{uuid.uuid4().hex[:12]}"
-    s3.create_bucket(Bucket=name)
-    # With versioning on, every write gives the object a new version ID. That is how the
-    # tests tell an object that was written again from one that was left alone.
-    s3.put_bucket_versioning(Bucket=name, VersioningConfiguration={"Status": "Enabled"})
-    return name
 
 
 @pytest.fixture

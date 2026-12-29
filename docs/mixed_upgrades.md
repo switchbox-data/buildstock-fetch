@@ -70,7 +70,9 @@ mus.export_scenario_to_cairo("./scenario.csv")
 
 ## Reading BuildStock Data with BuildStockRead
 
-Before using `MixedUpgradeScenario`, you can use `BuildStockRead` to explore individual releases:
+`BuildStockRead` is the main interface for reading what `bsf` downloads, and `MixedUpgradeScenario` reads through it. Before using `MixedUpgradeScenario`, you can use `BuildStockRead` to explore individual releases:
+
+Load curves can be stored one file per building, in the bulk layout, or both. `BuildStockRead` and `MixedUpgradeScenario` read whichever is faster for the buildings asked for: see [Reading either layout](usage.md#reading-either-layout).
 
 ```python
 from buildstock_fetch.read import BuildStockRead

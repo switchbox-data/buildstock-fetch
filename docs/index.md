@@ -42,6 +42,18 @@ bsf --product resstock --release_year 2022 --weather_file tmy3 --release_version
 
 For more details about the usage, see [Usage](https://switchbox-data.github.io/buildstock-fetch/usage/)
 
+## Reading what you downloaded
+
+`BuildStockRead` is the main interface for reading the metadata and load curves that `bsf` downloads. Use it instead of opening the Parquet files by path: it finds the files on disk or in S3, checks that the upgrades you ask for are there, and reads load curves from whichever layout they are stored in.
+
+```python
+from buildstock_fetch.read import BuildStockRead
+
+bsr = BuildStockRead("./CA_data", "res_2022_tmy3_1", states="CA")
+metadata = bsr.read_metadata(upgrades="0").collect()
+```
+
+For more details, see [Reading downloaded data](https://switchbox-data.github.io/buildstock-fetch/usage/#reading-downloaded-data).
 
 ## Installing the Python library
 

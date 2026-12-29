@@ -7,6 +7,7 @@ upgrades over time.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 from collections.abc import Collection, Iterable
@@ -18,6 +19,7 @@ import polars as pl
 from cloudpathlib import S3Path
 from typing_extensions import final, override
 
+from buildstock_fetch.bulk import BULK_FOLDER_SUFFIX
 from buildstock_fetch.explore import DownloadedData, filter_downloads
 from buildstock_fetch.read import BuildStockRead, DataNotFoundError
 from buildstock_fetch.releases import BuildstockRelease, BuildstockReleases
@@ -305,16 +307,24 @@ class MixedUpgradeScenario:
         Returns:
             Set of available upgrade IDs found in the directory structure.
         """
-        base_path = self.data_path / self.release.key / file_type
-
         available_upgrades = set()
-        for state_dir in base_path.iterdir():
-            if self.states is None or state_dir.name.removeprefix("state=") in self.states:
-                for upgrade_dir in state_dir.iterdir():
-                    upgrade_id = upgrade_dir.name.removeprefix("upgrade=")
-                    available_upgrades.add(normalize_upgrade_id(upgrade_id))
+        for upgrade_dir in self._upgrade_dirs(file_type) + self._upgrade_dirs(file_type + BULK_FOLDER_SUFFIX):
+            upgrade_id = upgrade_dir.name.removeprefix("upgrade=")
+            available_upgrades.add(normalize_upgrade_id(upgrade_id))
 
         return frozenset(available_upgrades)
+
+    def _upgrade_dirs(self, folder: str) -> list[Path | S3Path]:
+        """The `upgrade=` folders of the scenario's states under one folder of the release, if it exists."""
+        base_path = self.data_path / self.release.key / folder
+        if not base_path.exists():
+            return []
+        return [
+            upgrade_dir
+            for state_dir in base_path.iterdir()
+            if self.states is None or state_dir.name.removeprefix("state=") in self.states
+            for upgrade_dir in state_dir.iterdir()
+        ]
 
     def _validate_data_availability(self, file_type: FileType) -> None:
         """Validate that all required upgrade data exists on disk.
@@ -357,23 +367,26 @@ class MixedUpgradeScenario:
         available: dict[int, set[int]] = {uid: set() for uid in needed_upgrades}
 
         # Scan parquet directory structure directly
-        base_path = self.data_path / self.release.key / file_type
-        for state_dir in base_path.iterdir():
-            if self.states is None or state_dir.name.removeprefix("state=") in self.states:
-                for upgrade_dir in state_dir.iterdir():
-                    try:
-                        upgrade_id = int(upgrade_dir.name.removeprefix("upgrade="))
-                        if upgrade_id not in available:
-                            continue
+        for upgrade_dir in self._upgrade_dirs(file_type):
+            try:
+                upgrade_id = int(upgrade_dir.name.removeprefix("upgrade="))
+                if upgrade_id not in available:
+                    continue
 
-                        # List files and extract building IDs from filenames
-                        for file_path in upgrade_dir.glob("*.parquet"):
-                            match = re.match(r"^(\d+)-", file_path.name)
-                            if match:
-                                bldg_id = int(match.group(1))
-                                available[upgrade_id].add(bldg_id)
-                    except (ValueError, AttributeError):
-                        continue
+                # List files and extract building IDs from filenames
+                for file_path in upgrade_dir.glob("*.parquet"):
+                    match = re.match(r"^(\d+)-", file_path.name)
+                    if match:
+                        bldg_id = int(match.group(1))
+                        available[upgrade_id].add(bldg_id)
+            except (ValueError, AttributeError):
+                continue
+
+        # The buildings of the bulk layout can't be told from file names, so an upgrade stored
+        # that way is left without a list, and reading it doesn't warn about missing files.
+        for upgrade_dir in self._upgrade_dirs(file_type + BULK_FOLDER_SUFFIX):
+            with contextlib.suppress(ValueError):
+                available.pop(int(upgrade_dir.name.removeprefix("upgrade=")), None)
 
         cached = {uid: frozenset(ids) for uid, ids in available.items()}
         self._available_bldg_ids_cache[file_type] = cached
