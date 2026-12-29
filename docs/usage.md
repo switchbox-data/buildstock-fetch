@@ -12,6 +12,7 @@ A Python CLI tool for downloading building energy simulation data from the Natio
 - [Quick Start](#quick-start)
 - [Usage Examples](#usage-examples)
 - [Command Line Interface](#command-line-interface)
+- [When downloads fail](#when-downloads-fail)
 - [Reading downloaded data](#reading-downloaded-data)
 - [Bulk layout for load curves](#bulk-layout-for-load-curves)
 
@@ -173,6 +174,8 @@ output_directory/
 
 To read the metadata and load curves back, use `BuildStockRead` rather than these paths: see [Reading downloaded data](#reading-downloaded-data).
 
+A release folder can also hold `download_errors.csv`, the list of load curves that could not be downloaded: see [When downloads fail](#when-downloads-fail).
+
 ## Usage Examples
 
 ### Example 1: Download Metadata for California
@@ -286,6 +289,7 @@ Select output directory: ./data
 | `--tasks` | `-t` | Number of files to download at the same time, 1 to 100. Default 15 | `--tasks 5` |
 | `--connections` | | Number of HTTP connections to keep open. Default: same as `--tasks` | `--connections 10` |
 | `--processing_tasks` | | Number of downloaded files to process at the same time. Default: number of CPUs | `--processing_tasks 4` |
+| `--redownload` | | Download every load curve again. Without it, load curves that are already in the output directory are left alone: see [Running a download again](#running-a-download-again) | `--redownload` |
 | `--loglevel` | | How much to log: `critical`, `error`, `warning`, `info` or `debug`. Default `error` | `--loglevel warning` |
 | `--logmem` | | Log memory use every 10 seconds | `--logmem` |
 | `--version` | | Print the version and exit | `--version` |
@@ -346,9 +350,10 @@ downloaded_paths, failed_downloads = fetch_bldg_data(
 | `max_workers` | none | The older name for `max_tasks`. Pass one or the other. |
 | `max_connections` | same as `max_tasks` | Number of HTTP connections to keep open. Same as `--connections`. |
 | `max_processing_tasks` | number of CPUs | Number of downloaded files to process at the same time. Same as `--processing_tasks`. |
+| `redownload` | `False` | Download every load curve again. Same as `--redownload`: see [Running a download again](#running-a-download-again). |
 | `weather_states` | none | No longer needed, and ignored. Weather files are downloaded for every state the release has them for. |
 
-`max_tasks`, `max_connections` and `max_processing_tasks` must be passed by name.
+`max_tasks`, `max_connections`, `max_processing_tasks` and `redownload` must be passed by name.
 
 #### What `fetch_bldg_data` returns
 
@@ -359,13 +364,112 @@ Two lists:
 
 Weather files and trip schedules exist for a few states only. Where a release does not have them for a state, nothing is attempted: a warning is logged, and the file is in neither list.
 
+The two lists come as a `FetchResult`, which unpacks as above (`paths, failed = fetch_bldg_data(...)`) and has more detail as attributes:
+
+| Attribute | What it holds |
+|-----------|---------------|
+| `failures` | One entry per file in the second list: its `path`, its `file_type`, the `reason` and, for load curves, the `building` and the `kind` (`"not_found"`, `"network"` or `"processing"`: see [Three kinds of failure](#three-kinds-of-failure)). |
+| `not_found_failures` | The load curves NREL does not have. No download can get them. |
+| `network_failures` | The load curves whose download failed. Running the same request again may get them. |
+| `processing_failures` | The load curves that were downloaded but could not be built. Running the same request again gives the same error. |
+| `ok` | `True` when nothing is missing except files NREL does not have. |
+| `already_there` | The load curves that were not downloaded because a complete copy was already there. |
+| `error_logs` | The path of each [error log](#the-error-log) that has rows. |
+
 A request that cannot be right raises a `ValueError` before anything is downloaded: an unknown file type, a file type the release does not offer, or a building that is not in its release and state.
 
-The `bsf` command prints the same two lists as counts, and exits with code 1 if any download failed.
+The `bsf` command prints the same lists as counts. Its exit code is described under [The exit code](#the-exit-code).
 
 #### In a notebook
 
 `fetch_bldg_data` works in a Jupyter notebook as it does in a script. Interrupting the cell stops the download.
+
+## When downloads fail
+
+A download of a whole state asks NREL for tens of thousands of files, and some of those requests fail. `bsf` writes every file it can, tells you which ones it couldn't, and downloads only those when you run the same request again.
+
+This section is about load curves (`load_curve_15min`, `load_curve_hourly`, `load_curve_daily` and `load_curve_monthly`), which are downloaded one building at a time. The other file types are downloaded as before: a failure is retried, listed in the summary, and ends `bsf` with exit code 1.
+
+### Three kinds of failure
+
+| Kind | What happened | What `bsf` does |
+|------|---------------|-----------------|
+| `not_found` | NREL does not have the building's file. Its server answers 404. | Asks once and moves on. Asking again cannot help. |
+| `network` | The download failed: a dropped connection, a timeout, a server error, or a file that arrives damaged. | Tries the building up to 9 times, waiting longer between tries. If it still fails, tries it once more after every other building has finished, because a bad connection has often recovered by then. |
+| `processing` | The file was downloaded whole, and `bsf` could not build the load curve from it. | Writes the other load curves of the building and does not download it again: the same file would give the same error. |
+
+A file counts as damaged when it cannot be read as Parquet or does not hold a whole year of rows: 8,760 rows for an hourly load curve, and 35,040 for a 15-minute one. The two 2022 ResStock releases with 2012 weather (`res_2022_amy2012_1` and `res_2022_amy2012_1.1`) include 29 February, so theirs have 8,784 and 35,136.
+
+A network failure is worth running the download again for. A processing failure is not: it points to a problem in the file or in `bsf`, and the `error` column of the log says what it was.
+
+Before it finishes, `bsf` compares the files you asked for with the files that are there. A file that is missing for any reason is reported, whether or not a download of it failed.
+
+### The error log
+
+The load curves that are missing are listed in `download_errors.csv` in the release folder, for example `data/res_2024_amy2018_2/download_errors.csv`. It has one row per missing file:
+
+| Column | Meaning |
+|--------|---------|
+| `bldg_id`, `release`, `state`, `upgrade`, `file_type` | The file that is missing. |
+| `kind` | `not_found`, `network` or `processing`. |
+| `error` | The last error for this file. |
+| `time` | When it last failed, in UTC. |
+| `bsf_version` | The version of `bsf` that tried to download it. |
+
+```
+bldg_id,release,state,upgrade,file_type,kind,error,time,bsf_version
+135603,res_2024_amy2018_2,NY,0,load_curve_hourly,not_found,HTTPStatusError: Client error '404 Not Found' for url ...,2026-12-29T18:04:11+00:00,1.6.7
+318905,res_2024_amy2018_2,NY,0,load_curve_hourly,network,ReadTimeout: ,2026-12-29T18:11:52+00:00,1.6.7
+```
+
+The log says what is missing now, not what has ever failed. Each download replaces the rows of the files it asked for: a file that arrived is taken out, and a file that is still missing gets its latest error. Rows of files that the download did not ask for, such as another state's, are kept. When nothing is missing, the log is deleted.
+
+The log is in the release folder and not in a data folder such as `load_curve_hourly/state=NY/upgrade=00/`, because Polars refuses to scan a folder that also holds a file of another type. If you copy a release folder to S3, copy the log with it, so that [the reader can warn about the missing buildings](#missing-buildings-when-reading).
+
+### The exit code
+
+| What is missing after the download | Exit code of `bsf` |
+|------------------------------------|--------------------|
+| Nothing | 0 |
+| Only files NREL does not have | 0, with a warning that counts them |
+| At least one file with a network or processing failure | 1 |
+
+A script that runs `bsf` can therefore stop on exit code 1. It does not stop for buildings that no download can get. Running the same command again gets the files with a network failure. If it still exits with code 1 and the summary says files "were downloaded but could not be built", running it again will not help.
+
+`fetch_bldg_data` never raises for a failed download. Check `ok` on what it returns:
+
+```python
+result = fetch_bldg_data(bldg_ids, ("load_curve_hourly",), "./data")
+if not result.ok:
+    raise RuntimeError(
+        f"{len(result.network_failures)} files failed to download and"
+        f" {len(result.processing_failures)} could not be built"
+    )
+```
+
+### Running a download again
+
+Run the same command, or the same `fetch_bldg_data` call, again. Load curves that are already in the output directory are left alone, and only the missing ones are downloaded. A building that lacks one of the load curve types you asked for is downloaded again, and only the types it lacks are written.
+
+Buildings NREL does not have are asked for again, once each. That costs one short request per building.
+
+To download every load curve again, including the ones that are there, add `--redownload` (or `redownload=True`).
+
+A load curve file gets its name only when it is complete. It is written in a scratch folder in the release folder (`.incomplete/`), checked, and then renamed. So a run that is killed halfway leaves no damaged file in the data folders, and the next run does not mistake a half-written file for a finished one. The scratch folder is removed at the end of a download that finishes.
+
+### Missing buildings are not filled in
+
+`bsf` does not put zeros or averages in place of a building it could not download. Each building stands for a few hundred homes, so whether to leave a missing building out, reweight the others or do something else is a choice for whoever does the analysis. The error log gives the list of buildings to decide about.
+
+### Missing buildings when reading
+
+When `BuildStockRead` reads load curves, it checks the error log. If the log lists buildings that the read covers (the same load curve type, state and upgrade, and in the building list or sample if there is one), it warns (`MissingBuildingsWarning`) and says how many:
+
+```
+load_curve_hourly: 12 of the buildings this read covers could not be downloaded, so their rows are missing (9 that NREL does not have, 3 whose download failed and may work if it is run again). They are listed in data/res_2024_amy2018_2/download_errors.csv
+```
+
+The read still returns the rows of every other building. The warning is the same for both [layouts](#bulk-layout-for-load-curves), because the bulk layout is written from what was downloaded. A sum or an average over the result leaves those buildings out.
 
 ## Reading downloaded data
 
@@ -398,6 +502,7 @@ Reading through `BuildStockRead` matters because where and how the files are sto
 
 - **Load curves have two layouts.** A folder can hold one file per building, the bulk layout, or both. `BuildStockRead` finds both and reads the one that is faster for the buildings you ask for: see [Reading either layout](#reading-either-layout). Code that opens `load_curve_hourly/state=NY/upgrade=00/*.parquet` itself sees only one of them, and finds no files in a folder that is stored in the bulk layout only.
 - **The same rows and columns come back whichever layout is read**, with `state` and `upgrade` added as columns.
+- **Buildings that could not be downloaded are warned about.** A read that covers them says how many are missing: see [Missing buildings when reading](#missing-buildings-when-reading).
 - **Upgrades are checked.** Asking for an upgrade that the release doesn't have, or that isn't downloaded for every state you named, raises an error that names the upgrade and lists the ones that are there.
 - **Metadata of upgrade 0 has fewer columns than the other upgrades.** `read_metadata` puts them in one table and leaves the missing values empty.
 - **The same code reads a folder on your disk and a folder in S3.**
