@@ -54,7 +54,12 @@ def test_fetch_bldg_data_writes_the_files_and_returns_their_paths(fake_oedi: Fak
     assert set(paths) == {tmp_path / b.file_path(file_type) for b in buildings for file_type in FILE_TYPES}
 
 
-def run_bsf(output_directory: Path, file_types: Collection[str], states: Collection[str] = ("NY",)) -> Any:
+def run_bsf(
+    output_directory: Path,
+    file_types: Collection[str],
+    states: Collection[str] = ("NY",),
+    extra: Collection[str] = (),
+) -> Any:
     """Run the bsf command for the first 2 buildings of each state and upgrade."""
     return CliRunner().invoke(
         app,
@@ -62,6 +67,7 @@ def run_bsf(output_directory: Path, file_types: Collection[str], states: Collect
             *("--product", "resstock", "--release_year", "2024", "--weather_file", "amy2018", "--release_version", "2"),
             *("--states", " ".join(states), "--upgrade_id", " ".join(UPGRADES), "--file_type", " ".join(file_types)),
             *("--output_directory", str(output_directory), "--sample", "2"),
+            *extra,
         ],
     )
 
@@ -95,15 +101,34 @@ def test_the_bsf_command_and_fetch_bldg_data_write_identical_files(fake_oedi: Fa
 
 def test_the_bsf_command_exits_with_an_error_code_when_a_download_fails(fake_oedi: FakeOEDI, tmp_path: Path):
     # A script that runs bsf has only the exit code to go by.
-    found = list_buildings(RELEASE, "NY", normalize_upgrade_id("0"), 1)
-    serve(fake_oedi, found)
+    found, *failing = [b for u in UPGRADES for b in list_buildings(RELEASE, "NY", normalize_upgrade_id(u), 2)]
+    serve(fake_oedi, [found, *failing])
+    for building in failing:
+        fake_oedi.fail(building.load_curve_15min_path, times=100)
 
     result = run_bsf(tmp_path, ("load_curve_15min",))
 
     assert result.exit_code == 1
     assert "Downloaded 1 files" in result.output
     assert "3 files could not be downloaded" in result.output
-    assert files_in(tmp_path) == {tmp_path / found[0].file_path("load_curve_15min")}
+    assert set(tmp_path.rglob("*.parquet")) == {tmp_path / found.file_path("load_curve_15min")}
+
+
+def test_the_bsf_command_exits_normally_when_the_only_missing_files_are_ones_nrel_does_not_have(
+    fake_oedi: FakeOEDI, tmp_path: Path
+):
+    # No run can get these, so a script should not stop for them. They are warned about and logged.
+    found = list_buildings(RELEASE, "NY", normalize_upgrade_id("0"), 1)
+    serve(fake_oedi, found)
+
+    result = run_bsf(tmp_path, ("load_curve_15min",))
+
+    assert result.exit_code == 0
+    assert "Downloaded 1 files" in result.output
+    assert "3 files are missing because NREL does not have them" in result.output
+    assert "could not be downloaded" not in result.output
+    assert "download_errors.csv" in result.output.replace("\n", "")
+    assert set(tmp_path.rglob("*.parquet")) == {tmp_path / found[0].file_path("load_curve_15min")}
 
 
 def test_the_bsf_command_exits_normally_when_every_download_works(fake_oedi: FakeOEDI, tmp_path: Path):

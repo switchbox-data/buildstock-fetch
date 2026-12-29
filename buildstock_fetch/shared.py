@@ -3,11 +3,13 @@ import logging
 from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from itertools import groupby
 from pathlib import Path
-from typing import TypeVar, cast, final
+from typing import Literal, TypeVar, cast, final
 
 import aiofiles
+import httpx
 import tenacity
 from aiofiles.threadpool.binary import AsyncBufferedReader
 from httpx import AsyncClient
@@ -27,7 +29,26 @@ from rich.progress import (
 )
 from useful_types import SupportsRichComparisonT
 
+from .building_ import Building
 from .types import FileType
+
+FailureKind = Literal["not_found", "network", "processing"]
+"""Why a load curve could not be written, which decides whether asking again can help.
+
+"not_found": NREL does not have the file (it answered 404). It is asked for once and never
+retried. "network": the download failed, through a dropped connection, a timeout, a server
+error or a file that arrived damaged. These are retried, and running the request again may
+get them. "processing": the file was downloaded whole and the curve could not be built from
+it. Downloading it again would give the same error, so it is not retried.
+"""
+
+
+class DamagedFileError(Exception):
+    """A file that cannot be read as Parquet, or that does not hold a whole year of rows."""
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
 
 
 @dataclass(frozen=True)
@@ -38,6 +59,12 @@ class FailedDownload:
     path: Path
     """Where the file would have been written."""
     reason: str
+    kind: FailureKind | None = None
+    """Set for load curves. None for the other file types, whose failures are not sorted into kinds."""
+    building: Building | None = None
+    """The building the file belongs to, for the file types that have one file per building."""
+    time: datetime = field(default_factory=_now, compare=False)
+    """When it failed, in UTC."""
 
 
 @dataclass
@@ -50,24 +77,57 @@ class DownloadResult:
 
     paths: list[Path] = field(default_factory=list)
     failed: list[FailedDownload] = field(default_factory=list)
+    already_there: list[Path] = field(default_factory=list)
+    """The files that were asked for and not downloaded, because a complete copy was already there."""
+    error_logs: list[Path] = field(default_factory=list)
+    """The error log of each release that has files missing: see `download_errors`."""
 
     def extend(self, *others: "DownloadResult") -> None:
         for other in others:
             self.paths.extend(other.paths)
             self.failed.extend(other.failed)
+            self.already_there.extend(other.already_there)
+            self.error_logs.extend(other.error_logs)
 
     def without_duplicates(self) -> "DownloadResult":
         """The same result with each path and failure listed once, in the order first seen."""
-        return DownloadResult(list(dict.fromkeys(self.paths)), list(dict.fromkeys(self.failed)))
+        return DownloadResult(
+            list(dict.fromkeys(self.paths)),
+            list(dict.fromkeys(self.failed)),
+            list(dict.fromkeys(self.already_there)),
+            list(dict.fromkeys(self.error_logs)),
+        )
+
+
+def _last_error(error: BaseException) -> BaseException:
+    """The error itself, or the last error behind an exhausted retry."""
+    if isinstance(error, tenacity.RetryError):
+        cause = error.last_attempt.exception()
+        if cause is not None:
+            return cause
+    return error
 
 
 def describe_error(error: BaseException) -> str:
     """One line saying what went wrong, naming the last error behind an exhausted retry."""
-    if isinstance(error, tenacity.RetryError):
-        cause = error.last_attempt.exception()
-        if cause is not None:
-            error = cause
+    error = _last_error(error)
     return f"{type(error).__name__}: {error}"
+
+
+def is_not_found(error: BaseException) -> bool:
+    """Whether the server answered 404: it does not have the file, and asking again cannot help."""
+    error = _last_error(error)
+    return isinstance(error, httpx.HTTPStatusError) and error.response.status_code == httpx.codes.NOT_FOUND
+
+
+def failure_kind(error: BaseException) -> FailureKind:
+    """The kind of failure an error from downloading a file is."""
+    error = _last_error(error)
+    if is_not_found(error):
+        return "not_found"
+    if isinstance(error, httpx.HTTPError | DamagedFileError):
+        return "network"
+    return "processing"
 
 
 @final
@@ -149,8 +209,12 @@ async def estimate_download_size(client: AsyncClient, urls: Collection[str]) -> 
             try:
                 value = await future
                 results.append(value)
-            except Exception as _:
-                logging.getLogger(__name__).exception("An error occured while estimating download size")
+            except Exception as error:
+                if is_not_found(error):
+                    # The download itself reports a file the server does not have.
+                    logging.getLogger(__name__).info("Not counted in the download size: %s", describe_error(error))
+                else:
+                    logging.getLogger(__name__).exception("An error occured while estimating download size")
             progress.advance(task)
     return sum(results)
 
