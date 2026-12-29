@@ -391,7 +391,7 @@ A download still writes per-building files, and `BuildStockRead` still reads onl
 
 ### Converting a folder
 
-`bsf convert` takes the folder of one release and writes the other layout next to what is there. The files it reads are left as they are.
+`bsf convert` takes the folder of one release, on disk or in S3, and writes the other layout next to what is there. The files it reads are left as they are.
 
 ```bash
 # Per-building files to the bulk layout, for every load curve type, state and upgrade in the folder
@@ -402,6 +402,9 @@ bsf convert ./data/res_2024_amy2018_2 --file_type load_curve_hourly --states NY 
 
 # The bulk layout back to per-building files, for the buildings listed in a file
 bsf convert ./data/res_2024_amy2018_2 --to per_building --bldg_ids_file my_buildings.csv
+
+# A release folder in S3: read from the bucket and written back to it
+bsf convert s3://my-bucket/data/res_2024_amy2018_2 --states NY
 ```
 
 | Option | Description |
@@ -434,16 +437,27 @@ for folder in conversion.folders:
     print(folder.target, folder.buildings, folder.files)
 ```
 
+For S3, pass the location as a string: `convert_load_curves("s3://my-bucket/data/res_2024_amy2018_2")`.
+
+### Converting in S3
+
+Give `bsf convert` an `s3://` location and it reads the files from the bucket and writes the converted ones back to it. Nothing is stored on your disk, so you don't need to download the folder first or upload it afterwards.
+
+- **Credentials and region** come from your usual AWS settings: the same environment variables, profile or instance role that the `aws` command uses. The conversion needs to list, read, write and delete objects under the release folder.
+- **Run it close to the bucket.** Every file is read over the network, and a state has thousands of per-building files. From a machine in the bucket's AWS region, such as an EC2 instance, that is fast and has no transfer cost. From a laptop, the whole state travels down and up again over your own connection.
+- **The last step is not instant in S3.** The converted files are first written under a temporary name in the same bucket (`.bsf-convert-...` inside the release folder) and then copied to their place, because S3 cannot rename a folder. That copy happens inside S3, without the data passing through your machine, and is short next to the conversion itself. If the process is killed during the copy, the target folder holds only some of the files: run the same command again with `--replace`. Up to that step, a conversion that fails leaves the bucket as it was. A process that is killed outright can also leave unfinished uploads behind, which don't show up as files; a bucket lifecycle rule for incomplete multipart uploads removes them.
+- **`--replace` with `--to bulk`** deletes the files of the old bulk folder before it copies the new ones in. In a bucket with versioning turned on, S3 keeps the old files as earlier versions.
+- **A converted file can be at most 5 GB,** the most S3 copies in one step. Files at the default sizes are far below that (about 200 MB for hourly data). The conversion checks this before it changes the target.
+
 ### What to know before converting
 
 - **Existing data is never overwritten by accident.** The conversion checks before it writes anything, and stops if it would overwrite data:
     - *To bulk:* it stops if the bulk folder already holds data. With `--replace`, the new folder takes the place of the old one.
     - *To per-building:* files are added next to the ones already there, so you can convert one list of buildings now and another later. It stops only if a building it would write already has a file. With `--replace`, those buildings' files are overwritten; other buildings' files are never touched.
-- **A conversion that fails or is interrupted leaves the target as it was.** Everything is first written under a temporary name (`.bsf-convert-...` inside the release folder) and moved into place when it is complete. If the process is killed outright, that temporary folder can be left behind; it is safe to delete.
-- **Disk space.** The source files stay, so the conversion needs room for a second copy of what it converts.
-- **Memory and time.** Each worker holds one row group in memory and needs about 1.5 GB at the default sizes. Converting Rhode Island's hourly curves (1,911 buildings, 2.9 GB) on a 10-core laptop took 12 seconds and peaked at 6.6 GB with the default 4 workers, and 32 seconds and 2.4 GB with `--workers 1`.
+- **A conversion that fails or is interrupted leaves the target as it was.** Everything is first written under a temporary name (`.bsf-convert-...` inside the release folder) and moved into place when it is complete. If the process is killed outright, that temporary folder can be left behind; it is safe to delete. For the one exception in S3, see [Converting in S3](#converting-in-s3).
+- **Space.** The source files stay, so the conversion needs room for a second copy of what it converts, on the disk or in the bucket that holds the release folder.
+- **Memory and time.** Each worker holds one row group in memory and needs about 1.5 GB at the default sizes. Converting Rhode Island's hourly curves on disk (1,911 buildings, 2.9 GB) on a 10-core laptop took 13 seconds and peaked at 6.6 GB with the default 4 workers, and 31 seconds and 2.1 GB with `--workers 1`.
 - **PUMAs come from the release's building list** that ships with `bsf`. A building that is not in that list for its state stops the conversion. If your folder has another name than the release, for example a copy you adjusted, pass `--release`.
 - **Going back to per-building files drops `in.puma` and `bsf_version`,** so the files have the same columns as the ones `bsf` downloads and can share a folder with them.
 - **All files of a folder must have the same columns.** If they don't, for example because they were downloaded with different `bsf` versions, the conversion stops and names the columns that differ.
-- **Local folders only.** S3 paths are not supported.
 - **ComStock releases that list a building once per county** (`com_2024_amy2018_2` and the 2025 releases) are not covered, because such a building has more than one PUMA.

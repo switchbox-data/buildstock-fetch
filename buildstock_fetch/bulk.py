@@ -18,23 +18,32 @@ In the bulk layout:
   row groups, and `bsf_version`, the version of bsf that downloaded the building (empty when
   it isn't known).
 
+Both layouts can be on disk or in S3.
+
 This module has the code that writes the bulk layout (`plan_bulk_files`,
 `write_bulk_load_curves`) and the function that converts a folder from one layout to the
 other (`convert_load_curves`).
 """
 
+import contextlib
+import io
 import logging
 import os
 import shutil
 import threading
 import uuid
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast, get_args
 
+import botocore.config
+import botocore.exceptions
+import botocore.session
 import polars as pl
+import pyarrow as pa
+import pyarrow.fs
 import pyarrow.parquet as pq
 
 from .constants import METADATA_DIR
@@ -56,6 +65,7 @@ __all__ = [
     "ConvertedFolder",
     "Layout",
     "LoadCurveFileType",
+    "Location",
     "TargetNotEmptyError",
     "convert_load_curves",
     "plan_bulk_files",
@@ -94,7 +104,10 @@ T = TypeVar("T")
 ReadRows = Callable[[Sequence[int]], pl.DataFrame]
 """Given building IDs, returns all their load curve rows in one frame."""
 
-ProgressCallback = Callable[[Path, int, int], None]
+Location = Path | str
+"""Where a folder or file is: a `Path` on disk, or an "s3://bucket/key" string."""
+
+ProgressCallback = Callable[[Location, int, int], None]
 """Called with the folder being written, the steps done so far and the total number of steps."""
 
 
@@ -109,7 +122,7 @@ class _StoppedError(Exception):
 class TargetNotEmptyError(FileExistsError):
     """A bulk folder the conversion would write already holds data."""
 
-    def __init__(self, targets: Sequence[Path]) -> None:
+    def __init__(self, targets: Sequence[Location]) -> None:
         self.targets = list(targets)
         listed = "\n".join(f"  {target}" for target in self.targets)
         super().__init__(
@@ -121,7 +134,7 @@ class TargetNotEmptyError(FileExistsError):
 class BuildingsExistError(FileExistsError):
     """Buildings the conversion would write already have a per-building file."""
 
-    def __init__(self, existing: dict[Path, list[int]]) -> None:
+    def __init__(self, existing: dict[Location, list[int]]) -> None:
         self.existing = existing
         listed = "\n".join(
             f"  {target}: {len(bldg_ids)} building(s), such as {', '.join(str(bldg_id) for bldg_id in bldg_ids[:5])}"
@@ -161,8 +174,8 @@ class ConvertedFolder:
     file_type: LoadCurveFileType
     state: str
     upgrade: str
-    source: Path
-    target: Path
+    source: Location
+    target: Location
     buildings: int
     files: int
     rows: int
@@ -231,7 +244,7 @@ def plan_bulk_files(
 
 
 def write_bulk_load_curves(
-    target_dir: Path,
+    target_dir: Location,
     buildings: Iterable[BulkBuilding],
     read_rows: ReadRows,
     rows_per_building: int,
@@ -241,17 +254,18 @@ def write_bulk_load_curves(
     rows_per_file: int = DEFAULT_ROWS_PER_FILE,
     max_workers: int | None = None,
     on_buildings_written: Callable[[int], None] | None = None,
-) -> list[Path]:
+) -> list[Location]:
     """Write buildings' load curves into `target_dir` in the bulk layout.
 
     One row group is read and written at a time, so each worker never holds more than one
-    row group in memory. Each file is written under a temporary name and renamed when it is
-    complete, so a crash never leaves a half-written `part-*.parquet`.
+    row group in memory. A file only appears under its name when it is complete, so a crash
+    never leaves a half-written `part-*.parquet`.
 
     `target_dir` should be empty. Files already there are not removed.
 
     Args:
-        target_dir: The folder to write the `part-*.parquet` files to. Created if missing.
+        target_dir: The folder to write the `part-*.parquet` files to: a path on disk, or an
+            "s3://bucket/key" string. Created if missing.
         buildings: The buildings to write, each with its PUMA.
         read_rows: Called with the building IDs of one row group; returns all their rows.
             The frame must have `bldg_id` and `timestamp` columns, and the same columns
@@ -273,20 +287,9 @@ def write_bulk_load_curves(
             a needed column, or returns different columns for different row groups.
     """
     plans = plan_bulk_files(buildings, rows_per_building, rows_per_row_group, rows_per_file)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    schemas = _SameSchema()
-    stop = threading.Event()
-
-    def write(plan: BulkFilePlan) -> Path:
-        path = target_dir / plan.filename
-        try:
-            _write_bulk_file(path, plan, read_rows, bsf_version, schemas, stop, on_buildings_written)
-        except BaseException:
-            stop.set()
-            raise
-        return path
-
-    return _run_in_threads(write, plans, max_workers, stop)
+    store = _open_store(target_dir)
+    written = _write_bulk_files(store, "", plans, read_rows, bsf_version, max_workers, on_buildings_written)
+    return [store.location(path) for path in written]
 
 
 def puma_by_bldg_id(release: ReleaseKey, state: str) -> dict[int, str | None]:
@@ -319,7 +322,7 @@ def puma_by_bldg_id(release: ReleaseKey, state: str) -> dict[int, str | None]:
 
 
 def convert_load_curves(  # noqa: C901
-    release_dir: Path | str,
+    release_dir: Location,
     to: Layout = "bulk",
     *,
     release: str | None = None,
@@ -334,7 +337,7 @@ def convert_load_curves(  # noqa: C901
     max_workers: int | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> Conversion:
-    """Convert load curves that are already on disk from one layout to the other.
+    """Convert load curves that are already downloaded from one layout to the other, on disk or in S3.
 
     With `to="bulk"`, each `<file type>/state=XX/upgrade=NN/` folder of per-building files
     is written as `<file type>_bulk/state=XX/upgrade=NN/part-*.parquet`. With
@@ -353,9 +356,17 @@ def convert_load_curves(  # noqa: C901
       is given: then those buildings' files are overwritten. Other buildings' files are
       never touched.
 
+    In S3, files are read from and written to the bucket directly; nothing is stored on
+    local disk. S3 cannot rename a folder, so the finished files are copied from the
+    temporary folder to the target one after the other. That last step is short, but if
+    the process is killed during it the target folder holds only some of the files: run
+    the conversion again with `replace=True`.
+
     Args:
         release_dir: The folder of one release, the one that holds `load_curve_hourly/`
-            and the other file types: for example `./data/res_2024_amy2018_2`. A local path.
+            and the other file types: `./data/res_2024_amy2018_2`, or
+            `"s3://my-bucket/data/res_2024_amy2018_2"`. Pass an S3 location as a string.
+            S3 credentials and region come from the usual AWS settings.
         to: The layout to write: "bulk" or "per_building".
         release: The bsf release the load curves came from, such as "res_2024_amy2018_2".
             Each building's PUMA is taken from that release's building list. Defaults to
@@ -388,15 +399,12 @@ def convert_load_curves(  # noqa: C901
         BuildingsExistError: If buildings to convert already have a per-building file and
             `replace` is False.
         ConversionError: If there is nothing to convert, a building is not in the
-            release's building list, or the files of a folder don't have the same columns.
+            release's building list, the files of a folder don't have the same columns,
+            or a request to S3 fails.
         ValueError: If an argument is not valid.
     """
-    release_dir = Path(release_dir)
     if to not in get_args(Layout):
         msg = f"to must be one of {get_args(Layout)}, not {to!r}"
-        raise ValueError(msg)
-    if not release_dir.is_dir():
-        msg = f"{release_dir} is not a folder"
         raise ValueError(msg)
     if to == "per_building" and bsf_version is not None:
         msg = "bsf_version only applies when converting to the bulk layout"
@@ -405,11 +413,15 @@ def convert_load_curves(  # noqa: C901
         msg = "bldg_ids only applies when converting to per-building files"
         raise ValueError(msg)
     selected_types = _parse_file_types(file_types)
-    release_key = _parse_release(release or release_dir.name) if to == "bulk" else None
+    store = _open_store(release_dir)
+    if isinstance(store, _LocalStore) and not store.exists():
+        msg = f"{release_dir} is not a folder"
+        raise ValueError(msg)
+    release_key = _parse_release(release or store.name) if to == "bulk" else None
     wanted = None if bldg_ids is None else frozenset(bldg_ids)
 
     folders = _find_folders(
-        release_dir,
+        store,
         to,
         selected_types,
         None if states is None else {state.upper() for state in states},
@@ -420,19 +432,19 @@ def convert_load_curves(  # noqa: C901
         msg = f"No {source_layout} load curves to convert were found in {release_dir}"
         raise ConversionError(msg)
     if not replace:
-        _stop_if_targets_hold_data(folders, to, wanted)
+        _stop_if_targets_hold_data(store, folders, to, wanted)
 
     converted: list[ConvertedFolder] = []
     found: set[int] = set()
     for folder in folders:
-        scratch = release_dir / f".bsf-convert-{uuid.uuid4().hex[:12]}"
-        new_dir = scratch / "new"
-        new_dir.mkdir(parents=True)
+        scratch = f".bsf-convert-{uuid.uuid4().hex[:12]}"
+        new = f"{scratch}/new"
         try:
             if release_key is not None:
                 written = _write_as_bulk(
+                    store,
                     folder,
-                    new_dir,
+                    new,
                     release_key,
                     bsf_version,
                     rows_per_row_group,
@@ -441,22 +453,22 @@ def convert_load_curves(  # noqa: C901
                     on_progress,
                 )
             else:
-                written = _write_as_per_building(folder, new_dir, wanted, max_workers, on_progress)
+                written = _write_as_per_building(store, folder, new, wanted, max_workers, on_progress)
             found |= written.bldg_ids
             if not written.bldg_ids:
                 continue
             if to == "bulk":
-                _move_into_place(new_dir, folder.target, scratch)
+                store.place_folder(new, folder.target)
             else:
-                _move_files_into_place(new_dir, folder.target)
+                store.place_files(new, folder.target)
         finally:
-            shutil.rmtree(scratch, ignore_errors=True)
+            _discard(store, scratch)
         result = ConvertedFolder(
             file_type=folder.file_type,
             state=folder.state,
             upgrade=folder.upgrade,
-            source=folder.source,
-            target=folder.target,
+            source=store.location(folder.source),
+            target=store.location(folder.target),
             buildings=len(written.bldg_ids),
             files=written.files,
             rows=written.rows,
@@ -470,6 +482,290 @@ def convert_load_curves(  # noqa: C901
     if not_found:
         logger.warning("%d requested building(s) were not found in the converted folders", len(not_found))
     return Conversion(folders=converted, bldg_ids_not_found=not_found)
+
+
+# --- Where the files are: on disk or in S3 ---
+#
+# The conversion names every file by its path inside the release folder, with "/" between
+# the parts ("load_curve_hourly/state=NY/upgrade=00/100-0.parquet"). A store turns such a
+# path into a file on disk or an object in S3, and knows how to put finished files in place.
+
+
+class _LocalStore:
+    """A release folder on disk."""
+
+    io_threads = 16
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+
+    @property
+    def name(self) -> str:
+        return self._root.resolve().name
+
+    def exists(self) -> bool:
+        return self._root.is_dir()
+
+    def location(self, path: str) -> Location:
+        return self._root / path if path else self._root
+
+    def _path(self, path: str) -> Path:
+        return self._root / path if path else self._root
+
+    def subfolders(self, path: str) -> list[str]:
+        folder = self._path(path)
+        return sorted(child.name for child in folder.iterdir() if child.is_dir()) if folder.is_dir() else []
+
+    def files(self, path: str) -> list[str]:
+        folder = self._path(path)
+        return sorted(child.name for child in folder.iterdir() if child.is_file()) if folder.is_dir() else []
+
+    def read_bytes(self, path: str) -> bytes:
+        return self._path(path).read_bytes()
+
+    def read_metadata(self, path: str) -> Any:
+        return pq.read_metadata(self._path(path))
+
+    def open_parquet(self, path: str) -> Any:
+        return pq.ParquetFile(self._path(path))
+
+    def open_writer(self, path: str, schema: Any) -> Any:
+        target = self._path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return pq.ParquetWriter(target, schema, **_BULK_PARQUET_OPTIONS)
+
+    def write_files(self, folder: str, files: Sequence[tuple[str, bytes]]) -> None:
+        target = self._path(folder)
+        target.mkdir(parents=True, exist_ok=True)
+        for name, data in files:
+            (target / name).write_bytes(data)
+
+    def temporary_name(self, path: str) -> str:
+        """A file is written under this name and renamed when complete, so a crash leaves no half-written file."""
+        folder, _, name = path.rpartition("/")
+        return _join(folder, f".{name}.tmp")
+
+    def finish_file(self, temporary: str, path: str) -> None:
+        os.replace(self._path(temporary), self._path(path))
+
+    def delete_file(self, path: str) -> None:
+        self._path(path).unlink(missing_ok=True)
+
+    def place_folder(self, new: str, target: str) -> None:
+        """Make the finished folder the target, in one rename. What the target held is moved aside first."""
+        new_dir, target_dir = self._path(new), self._path(target)
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        replaced = new_dir.parent / "replaced"
+        had_data = target_dir.exists()
+        if had_data:
+            os.rename(target_dir, replaced)
+        try:
+            os.rename(new_dir, target_dir)
+        except BaseException:
+            if had_data:
+                os.rename(replaced, target_dir)
+            raise
+
+    def place_files(self, new: str, target: str) -> None:
+        """Add the finished files to the target folder. A file of the same name is overwritten."""
+        target_dir = self._path(target)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for path in sorted(self._path(new).iterdir()):
+            os.replace(path, target_dir / path.name)
+
+    def remove_folder(self, path: str) -> None:
+        shutil.rmtree(self._path(path), ignore_errors=True)
+
+
+class _S3Store:
+    """A release folder in S3: `s3://bucket/some/prefix`.
+
+    Parquet data goes through pyarrow's S3 filesystem. Listing, copying and deleting go
+    through botocore, because pyarrow's own delete leaves an empty "folder" object behind.
+    Credentials and region come from the usual AWS settings for both.
+    """
+
+    io_threads = 64
+
+    def __init__(self, url: str) -> None:
+        bucket, _, prefix = url.removeprefix("s3://").partition("/")
+        if not bucket:
+            msg = f"{url} has no bucket name"
+            raise ValueError(msg)
+        self._bucket = bucket
+        self._prefix = prefix.strip("/")
+        try:
+            # Looks up the region the bucket is in.
+            self._filesystem: Any = pyarrow.fs.FileSystem.from_uri(f"s3://{bucket}")[0]
+        except OSError as error:
+            msg = f"Could not reach the S3 bucket {bucket}: {error}"
+            raise ConversionError(msg) from error
+        with _s3_errors():
+            self._client: Any = botocore.session.get_session().create_client(
+                "s3",
+                region_name=self._filesystem.region or None,
+                config=botocore.config.Config(max_pool_connections=self.io_threads),
+            )
+
+    @property
+    def name(self) -> str:
+        return (self._prefix or self._bucket).rsplit("/", 1)[-1]
+
+    def location(self, path: str) -> Location:
+        return f"s3://{self._bucket}/{self._key(path)}"
+
+    def _key(self, path: str) -> str:
+        return _join(self._prefix, path)
+
+    def _arrow_path(self, path: str) -> str:
+        return f"{self._bucket}/{self._key(path)}"
+
+    def _list(self, path: str, recursive: bool = False) -> tuple[list[str], dict[str, int]]:
+        """The folders under a path, and its files with their size in bytes, as names relative to it."""
+        key = self._key(path)
+        prefix = f"{key}/" if key else ""
+        request = {"Bucket": self._bucket, "Prefix": prefix} | ({} if recursive else {"Delimiter": "/"})
+        folders: list[str] = []
+        files: dict[str, int] = {}
+        with _s3_errors():
+            for page in self._client.get_paginator("list_objects_v2").paginate(**request):
+                folders += [found["Prefix"][len(prefix) :].rstrip("/") for found in page.get("CommonPrefixes", [])]
+                # A key that ends in "/" is an empty "folder" object some tools create, not a file.
+                files |= {
+                    found["Key"][len(prefix) :]: found["Size"]
+                    for found in page.get("Contents", [])
+                    if not found["Key"].endswith("/")
+                }
+        return sorted(folders), dict(sorted(files.items()))
+
+    def subfolders(self, path: str) -> list[str]:
+        return self._list(path)[0]
+
+    def files(self, path: str) -> list[str]:
+        return list(self._list(path)[1])
+
+    def read_bytes(self, path: str) -> bytes:
+        with self._filesystem.open_input_file(self._arrow_path(path)) as source:
+            return cast(bytes, source.read())
+
+    def read_metadata(self, path: str) -> Any:
+        return pq.read_metadata(self._arrow_path(path), filesystem=self._filesystem)
+
+    def open_parquet(self, path: str) -> Any:
+        # pre_buffer fetches a row group's columns in a few large requests, not one per column.
+        return pq.ParquetFile(self._arrow_path(path), filesystem=self._filesystem, pre_buffer=True)
+
+    def open_writer(self, path: str, schema: Any) -> Any:
+        return pq.ParquetWriter(self._arrow_path(path), schema, filesystem=self._filesystem, **_BULK_PARQUET_OPTIONS)
+
+    def write_files(self, folder: str, files: Sequence[tuple[str, bytes]]) -> None:
+        """Upload small files, each in one request, many at a time."""
+
+        def put(file: tuple[str, bytes]) -> None:
+            self._client.put_object(Bucket=self._bucket, Key=self._key(_join(folder, file[0])), Body=file[1])
+
+        if files:
+            with _s3_errors(), ThreadPoolExecutor(min(len(files), self.io_threads)) as executor:
+                list(executor.map(put, files))
+
+    def temporary_name(self, path: str) -> str:
+        """An S3 object only appears when its upload completes, so it needs no temporary name."""
+        return path
+
+    def finish_file(self, temporary: str, path: str) -> None:
+        pass
+
+    def delete_file(self, path: str) -> None:
+        with _s3_errors():
+            self._client.delete_object(Bucket=self._bucket, Key=self._key(path))
+
+    def place_folder(self, new: str, target: str) -> None:
+        """Make the finished files the target folder's content.
+
+        S3 has no rename, so this is not one step. What the target held is deleted first,
+        then the new files are copied in: if this is cut short, the folder is incomplete
+        but never a mix of old and new files.
+        """
+        sizes = self._sizes_s3_can_copy(new)
+        self.remove_folder(target)
+        self._copy(new, target, sizes)
+
+    def place_files(self, new: str, target: str) -> None:
+        """Copy the finished files into the target folder, inside S3. A file of the same name is overwritten."""
+        self._copy(new, target, self._sizes_s3_can_copy(new))
+
+    def _sizes_s3_can_copy(self, folder: str) -> dict[str, int]:
+        """The files of a folder. Raises if S3 can't copy one of them in a single request."""
+        sizes = self._list(folder)[1]
+        too_large = [name for name, size in sizes.items() if size > _S3_COPY_LIMIT]
+        if too_large:
+            msg = (
+                f"{len(too_large)} converted file(s), such as {too_large[0]}, are larger than 5 GB, the most S3 "
+                "copies in one step. Nothing was changed. Convert with a smaller rows_per_file (--rows_per_file)."
+            )
+            raise ConversionError(msg)
+        return sizes
+
+    def _copy(self, new: str, target: str, names: Collection[str]) -> None:
+        def copy(name: str) -> None:
+            self._client.copy_object(
+                Bucket=self._bucket,
+                Key=self._key(_join(target, name)),
+                CopySource={"Bucket": self._bucket, "Key": self._key(_join(new, name))},
+            )
+
+        if names:
+            with _s3_errors(), ThreadPoolExecutor(min(len(names), self.io_threads)) as executor:
+                list(executor.map(copy, names))
+
+    def remove_folder(self, path: str) -> None:
+        names = list(self._list(path, recursive=True)[1])
+        with _s3_errors():
+            for start in range(0, len(names), _S3_DELETE_BATCH):
+                keys = [{"Key": self._key(_join(path, name))} for name in names[start : start + _S3_DELETE_BATCH]]
+                response = self._client.delete_objects(Bucket=self._bucket, Delete={"Objects": keys, "Quiet": True})
+                if response.get("Errors"):
+                    msg = f"Could not delete {len(response['Errors'])} object(s) under {self.location(path)}"
+                    raise ConversionError(msg)
+
+
+_Store = _LocalStore | _S3Store
+
+_BULK_PARQUET_OPTIONS: dict[str, Any] = {"compression": "zstd", "compression_level": 3}
+_S3_DELETE_BATCH = 1000  # the most keys S3 deletes in one request
+_S3_COPY_LIMIT = 5 * 1024**3  # the largest object S3 copies in one request
+
+
+def _open_store(location: Location) -> _Store:
+    text = str(location)
+    if text.startswith("s3://"):
+        return _S3Store(text)
+    if text.startswith("s3:/"):
+        msg = f"Pass an S3 location as a string starting with s3://, not as a Path: got {text}"
+        raise ValueError(msg)
+    return _LocalStore(Path(location))
+
+
+@contextlib.contextmanager
+def _s3_errors() -> Iterator[None]:
+    """Turn botocore's errors (no credentials, no such bucket, access denied) into a ConversionError."""
+    try:
+        yield
+    except (botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError) as error:
+        msg = f"A request to S3 failed: {error}"
+        raise ConversionError(msg) from error
+
+
+def _discard(store: _Store, scratch: str) -> None:
+    """Delete the temporary folder. Failing to must not hide the error that got us here."""
+    try:
+        store.remove_folder(scratch)
+    except Exception:
+        logger.warning("Could not delete the temporary folder %s", store.location(scratch), exc_info=True)
+
+
+def _join(*parts: str) -> str:
+    return "/".join(part for part in parts if part)
 
 
 # --- Writing the bulk layout ---
@@ -493,8 +789,33 @@ class _SameSchema:
             raise ConversionError(msg)
 
 
+def _write_bulk_files(
+    store: _Store,
+    folder: str,
+    plans: Sequence[BulkFilePlan],
+    read_rows: ReadRows,
+    bsf_version: str | None,
+    max_workers: int | None,
+    on_buildings_written: Callable[[int], None] | None,
+) -> list[str]:
+    schemas = _SameSchema()
+    stop = threading.Event()
+
+    def write(plan: BulkFilePlan) -> str:
+        path = _join(folder, plan.filename)
+        try:
+            _write_bulk_file(store, path, plan, read_rows, bsf_version, schemas, stop, on_buildings_written)
+        except BaseException:
+            stop.set()
+            raise
+        return path
+
+    return cast(list[str], _run_in_threads(write, plans, max_workers, stop))
+
+
 def _write_bulk_file(
-    path: Path,
+    store: _Store,
+    path: str,
     plan: BulkFilePlan,
     read_rows: ReadRows,
     bsf_version: str | None,
@@ -502,28 +823,29 @@ def _write_bulk_file(
     stop: threading.Event,
     on_buildings_written: Callable[[int], None] | None,
 ) -> None:
-    temporary = path.with_name(f".{path.name}.tmp")
+    temporary = store.temporary_name(path)
     writer: Any = None
+    complete = False
     try:
         for row_group in plan.row_groups:
             if stop.is_set():
                 raise _StoppedError
             table = _row_group_frame(row_group, read_rows, bsf_version).to_arrow()
-            schemas.check(table.schema, path.name)
+            schemas.check(table.schema, plan.filename)
             if writer is None:
-                writer = pq.ParquetWriter(temporary, table.schema, compression="zstd", compression_level=3)
+                writer = store.open_writer(temporary, table.schema)
             # One call, one row group: without row_group_size pyarrow would split large tables.
             writer.write_table(table, row_group_size=table.num_rows)
             if on_buildings_written is not None:
                 on_buildings_written(len(row_group))
-        if writer is not None:
-            writer.close()
-            writer = None
-            os.replace(temporary, path)
+        complete = True
     finally:
         if writer is not None:
             writer.close()
-        temporary.unlink(missing_ok=True)
+            if not complete:
+                store.delete_file(temporary)
+    if writer is not None:
+        store.finish_file(temporary, path)
 
 
 def _row_group_frame(row_group: Sequence[BulkBuilding], read_rows: ReadRows, bsf_version: str | None) -> pl.DataFrame:
@@ -573,11 +895,14 @@ def _is_in_order(frame: pl.DataFrame) -> bool:
 
 @dataclass(frozen=True)
 class _Folder:
+    """One file type, state and upgrade to convert. Paths are inside the release folder."""
+
     file_type: LoadCurveFileType
     state: str
     upgrade: str
-    source: Path
-    target: Path
+    source: str
+    target: str
+    source_files: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -589,14 +914,14 @@ class _Written:
 
 @dataclass(frozen=True)
 class _SourceFile:
-    path: Path
+    path: str
     bldg_id: int
     rows: int
     schema: Any
 
 
 def _find_folders(
-    release_dir: Path,
+    store: _Store,
     to: Layout,
     file_types: Sequence[LoadCurveFileType],
     states: set[str] | None,
@@ -604,24 +929,73 @@ def _find_folders(
 ) -> list[_Folder]:
     folders = []
     for file_type in file_types:
-        per_building, bulk = release_dir / file_type, release_dir / f"{file_type}{BULK_FOLDER_SUFFIX}"
+        per_building, bulk = file_type, f"{file_type}{BULK_FOLDER_SUFFIX}"
         source_root, target_root = (per_building, bulk) if to == "bulk" else (bulk, per_building)
-        for source in sorted(source_root.glob("state=*/upgrade=*")):
-            state, upgrade = source.parent.name.removeprefix("state="), source.name.removeprefix("upgrade=")
-            if not source.is_dir() or not upgrade.isdigit() or not any(source.glob("*.parquet")):
+        for state_folder in store.subfolders(source_root):
+            state = state_folder.removeprefix("state=")
+            if not state_folder.startswith("state=") or (states is not None and state.upper() not in states):
                 continue
-            if (states is not None and state.upper() not in states) or (
-                upgrades is not None and int(upgrade) not in upgrades
-            ):
-                continue
-            target = target_root / source.parent.name / source.name
-            folders.append(_Folder(file_type, state, upgrade, source, target))
+            for upgrade_folder in store.subfolders(_join(source_root, state_folder)):
+                upgrade = upgrade_folder.removeprefix("upgrade=")
+                if not upgrade_folder.startswith("upgrade=") or not upgrade.isdigit():
+                    continue
+                if upgrades is not None and int(upgrade) not in upgrades:
+                    continue
+                source = _join(source_root, state_folder, upgrade_folder)
+                names = tuple(
+                    name for name in store.files(source) if name.endswith(".parquet") and not name.startswith(".")
+                )
+                if names:
+                    target = _join(target_root, state_folder, upgrade_folder)
+                    folders.append(_Folder(file_type, state, upgrade, source, target, names))
     return folders
 
 
+def _stop_if_targets_hold_data(
+    store: _Store, folders: Sequence[_Folder], to: Layout, wanted: frozenset[int] | None
+) -> None:
+    """Raise if the conversion would overwrite data. Called before anything is written."""
+    names_in = {folder.target: set(store.files(folder.target)) for folder in folders}
+    occupied = [folder for folder in folders if names_in[folder.target]]
+    if to == "bulk":
+        if occupied:
+            raise TargetNotEmptyError([store.location(folder.target) for folder in occupied])
+        return
+    # Per-building files are added next to the ones already there, so only the buildings
+    # that would be written matter.
+    existing: dict[Location, list[int]] = {}
+    for folder in occupied:
+        to_write = _bldg_ids_in_bulk(store, folder)
+        if wanted is not None:
+            to_write &= wanted
+        clashes = sorted(
+            bldg_id for bldg_id in to_write if _per_building_name(bldg_id, folder.upgrade) in names_in[folder.target]
+        )
+        if clashes:
+            existing[store.location(folder.target)] = clashes
+    if existing:
+        raise BuildingsExistError(existing)
+
+
+def _bldg_ids_in_bulk(store: _Store, folder: _Folder) -> set[int]:
+    """The buildings a bulk folder holds, read from its `bldg_id` column alone."""
+    paths = [_join(folder.source, name) for name in folder.source_files]
+    with ThreadPoolExecutor(store.io_threads) as executor:
+        return {bldg_id for ids in executor.map(lambda path: _bldg_ids_in_file(store, path), paths) for bldg_id in ids}
+
+
+def _bldg_ids_in_file(store: _Store, path: str) -> list[int]:
+    parquet_file = store.open_parquet(path)
+    try:
+        return cast(list[int], parquet_file.read(columns=["bldg_id"]).column("bldg_id").unique().to_pylist())
+    finally:
+        parquet_file.close()
+
+
 def _write_as_bulk(
+    store: _Store,
     folder: _Folder,
-    new_dir: Path,
+    new: str,
     release: ReleaseKey,
     bsf_version: str | None,
     rows_per_row_group: int,
@@ -629,19 +1003,23 @@ def _write_as_bulk(
     max_workers: int | None,
     on_progress: ProgressCallback | None,
 ) -> _Written:
-    paths = sorted(folder.source.glob("*.parquet"))
-    with ThreadPoolExecutor(_FOOTER_THREADS) as executor:
-        sources = list(executor.map(_read_footer, paths))
+    paths = [_join(folder.source, name) for name in folder.source_files]
+    with ThreadPoolExecutor(store.io_threads) as executor:
+        sources = list(executor.map(lambda path: _read_footer(store, path), paths))
 
-    path_of: dict[int, Path] = {}
+    path_of: dict[int, str] = {}
     for source in sources:
         if source.bldg_id in path_of:
-            msg = f"Building {source.bldg_id} is in two files: {path_of[source.bldg_id]} and {source.path}"
+            msg = (
+                f"Building {source.bldg_id} is in two files: "
+                f"{store.location(path_of[source.bldg_id])} and {store.location(source.path)}"
+            )
             raise ConversionError(msg)
         path_of[source.bldg_id] = source.path
         if not source.schema.equals(sources[0].schema, check_metadata=False):
+            first, other = sources[0].path.rsplit("/", 1)[-1], source.path.rsplit("/", 1)[-1]
             msg = (
-                f"{source.path.name} doesn't have the same columns as {sources[0].path.name}, in {folder.source}. "
+                f"{other} doesn't have the same columns as {first}, in {store.location(folder.source)}. "
                 f"{_schema_difference(sources[0].schema, source.schema)} "
                 "Files with different columns can't share a bulk folder; download these buildings again."
             )
@@ -651,74 +1029,82 @@ def _write_as_bulk(
     unknown = sorted(path_of.keys() - pumas.keys())
     if unknown:
         msg = (
-            f"{len(unknown)} building(s) in {folder.source} are not in the building list of {release} for "
-            f"{folder.state}, so their PUMA is unknown: {unknown[:10]}{' ...' if len(unknown) > 10 else ''}. "
+            f"{len(unknown)} building(s) in {store.location(folder.source)} are not in the building list of "
+            f"{release} for {folder.state}, so their PUMA is unknown: {unknown[:10]}{' ...' if len(unknown) > 10 else ''}. "
             "If these load curves came from another release, pass it as release= (--release)."
         )
         raise ConversionError(msg)
 
-    progress = _Progress(folder.target, len(path_of), on_progress)
-    written = write_bulk_load_curves(
-        new_dir,
+    plans = plan_bulk_files(
         [BulkBuilding(bldg_id, pumas[bldg_id]) for bldg_id in path_of],
-        lambda ids: pl.read_parquet([path_of[bldg_id] for bldg_id in ids], hive_partitioning=False),
-        rows_per_building=max(source.rows for source in sources),
-        bsf_version=bsf_version,
-        rows_per_row_group=rows_per_row_group,
-        rows_per_file=rows_per_file,
-        max_workers=max_workers,
-        on_buildings_written=progress.advance,
+        max(source.rows for source in sources),
+        rows_per_row_group,
+        rows_per_file,
     )
+    progress = _Progress(store.location(folder.target), len(path_of), on_progress)
+    # One pool for every worker: a per-building file is small, so it is fetched whole, many at a time.
+    with ThreadPoolExecutor(store.io_threads, thread_name_prefix="buildstock-fetch-read") as readers:
+
+        def read_rows(ids: Sequence[int]) -> pl.DataFrame:
+            tables = list(readers.map(lambda bldg_id: _read_whole_file(store, path_of[bldg_id]), ids))
+            return cast(pl.DataFrame, pl.from_arrow(pa.concat_tables(tables), rechunk=False))
+
+        written = _write_bulk_files(store, new, plans, read_rows, bsf_version, max_workers, progress.advance)
     return _Written(frozenset(path_of), len(written), sum(source.rows for source in sources))
 
 
-def _read_footer(path: Path) -> _SourceFile:
+def _read_whole_file(store: _Store, path: str) -> Any:
+    return pq.ParquetFile(pa.BufferReader(store.read_bytes(path))).read()
+
+
+def _read_footer(store: _Store, path: str) -> _SourceFile:
     """Read a per-building file's building ID, row count and columns from its footer, without reading its data."""
-    metadata = pq.read_metadata(path)
+    metadata = store.read_metadata(path)
     names: list[str] = metadata.schema.names
     if "bldg_id" not in names:
-        msg = f"{path} has no 'bldg_id' column"
+        msg = f"{store.location(path)} has no 'bldg_id' column"
         raise ConversionError(msg)
     if metadata.num_rows == 0:
-        msg = f"{path} has no rows"
+        msg = f"{store.location(path)} has no rows"
         raise ConversionError(msg)
     index = names.index("bldg_id")
     ids: set[int] = set()
     for row_group in range(metadata.num_row_groups):
         statistics = metadata.row_group(row_group).column(index).statistics
         if statistics is None or not statistics.has_min_max:
-            ids = set(pl.read_parquet(path, columns=["bldg_id"], hive_partitioning=False)["bldg_id"].unique().to_list())
+            ids = set(_bldg_ids_in_file(store, path))
             break
         ids.update((statistics.min, statistics.max))
     if len(ids) != 1:
-        msg = f"{path} holds {len(ids)} buildings; a per-building file must hold exactly one"
+        msg = f"{store.location(path)} holds {len(ids)} buildings; a per-building file must hold exactly one"
         raise ConversionError(msg)
     return _SourceFile(path, int(ids.pop()), int(metadata.num_rows), metadata.schema.to_arrow_schema())
 
 
 def _write_as_per_building(
+    store: _Store,
     folder: _Folder,
-    new_dir: Path,
+    new: str,
     wanted: frozenset[int] | None,
     max_workers: int | None,
     on_progress: ProgressCallback | None,
 ) -> _Written:
-    paths = sorted(folder.source.glob("*.parquet"))
-    with ThreadPoolExecutor(_FOOTER_THREADS) as executor:
-        row_groups = list(executor.map(lambda path: int(pq.read_metadata(path).num_row_groups), paths))
-    progress = _Progress(folder.target, sum(row_groups), on_progress)
+    paths = [_join(folder.source, name) for name in folder.source_files]
+    with ThreadPoolExecutor(store.io_threads) as executor:
+        row_groups = list(executor.map(lambda path: int(store.read_metadata(path).num_row_groups), paths))
+    progress = _Progress(store.location(folder.target), sum(row_groups), on_progress)
     lock = threading.Lock()
     written: set[int] = set()
     stop = threading.Event()
 
-    def split(path: Path) -> int:
+    def split(path: str) -> int:
         rows = 0
-        bulk_file = pq.ParquetFile(path)
+        bulk_file = store.open_parquet(path)
         try:
             for index in range(bulk_file.num_row_groups):
                 if stop.is_set():
                     raise _StoppedError  # noqa: TRY301
-                rows += _split_row_group(bulk_file, index, path, new_dir, folder.upgrade, wanted, written, lock)
+                rows += _split_row_group(store, bulk_file, index, path, new, folder.upgrade, wanted, written, lock)
                 progress.advance(1)
         except BaseException:
             stop.set()
@@ -732,10 +1118,11 @@ def _write_as_per_building(
 
 
 def _split_row_group(
+    store: _Store,
     bulk_file: Any,
     index: int,
-    path: Path,
-    new_dir: Path,
+    path: str,
+    new: str,
     upgrade: str,
     wanted: frozenset[int] | None,
     written: set[int],
@@ -751,14 +1138,22 @@ def _split_row_group(
     if wanted is not None:
         frame = frame.filter(pl.col("bldg_id").is_in(sorted(wanted)))
     frame = frame.select([column for column in frame.columns if column not in (PUMA_COLUMN, BSF_VERSION_COLUMN)])
+    files: list[tuple[str, bytes]] = []
     for building in frame.partition_by("bldg_id", maintain_order=True):
         bldg_id = int(building["bldg_id"][0])
         with lock:
             if bldg_id in written:
-                msg = f"Building {bldg_id} is in more than one row group (found again in {path}), so this is not a bulk folder bsf wrote"
+                msg = (
+                    f"Building {bldg_id} is in more than one row group (found again in {store.location(path)}), "
+                    "so this is not a bulk folder bsf wrote"
+                )
                 raise ConversionError(msg)
             written.add(bldg_id)
-        building.write_parquet(new_dir / _per_building_name(bldg_id, upgrade))
+        # Written by Polars, like the per-building files bsf downloads.
+        data = io.BytesIO()
+        building.write_parquet(data)
+        files.append((_per_building_name(bldg_id, upgrade), data.getvalue()))
+    store.write_files(new, files)
     return frame.height
 
 
@@ -766,7 +1161,7 @@ def _split_row_group(
 
 
 class _Progress:
-    def __init__(self, folder: Path, total: int, callback: ProgressCallback | None) -> None:
+    def __init__(self, folder: Location, total: int, callback: ProgressCallback | None) -> None:
         self._folder, self._total, self._callback = folder, total, callback
         self._done = 0
         self._lock = threading.Lock()
@@ -810,68 +1205,9 @@ def _run_in_threads(
     return [future.result() for future in futures]
 
 
-def _move_into_place(new_dir: Path, target: Path, scratch: Path) -> None:
-    """Make the finished folder the target. What the target held before is moved aside, and deleted with `scratch`."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    replaced = scratch / "replaced"
-    had_data = target.exists()
-    if had_data:
-        os.rename(target, replaced)
-    try:
-        os.rename(new_dir, target)
-    except BaseException:
-        if had_data:
-            os.rename(replaced, target)
-        raise
-
-
-def _move_files_into_place(new_dir: Path, target: Path) -> None:
-    """Add the finished per-building files to the target folder. A file of the same name is overwritten."""
-    target.mkdir(parents=True, exist_ok=True)
-    for path in sorted(new_dir.iterdir()):
-        os.replace(path, target / path.name)
-
-
-def _stop_if_targets_hold_data(folders: Sequence["_Folder"], to: Layout, wanted: frozenset[int] | None) -> None:
-    """Raise if the conversion would overwrite data. Called before anything is written."""
-    occupied = [folder for folder in folders if _holds_data(folder.target)]
-    if to == "bulk":
-        if occupied:
-            raise TargetNotEmptyError([folder.target for folder in occupied])
-        return
-    # Per-building files are added next to the ones already there, so only the buildings
-    # that would be written matter.
-    existing: dict[Path, list[int]] = {}
-    for folder in occupied:
-        to_write = _bldg_ids_in_bulk(folder.source)
-        if wanted is not None:
-            to_write &= wanted
-        clashes = sorted(
-            bldg_id for bldg_id in to_write if (folder.target / _per_building_name(bldg_id, folder.upgrade)).exists()
-        )
-        if clashes:
-            existing[folder.target] = clashes
-    if existing:
-        raise BuildingsExistError(existing)
-
-
-def _bldg_ids_in_bulk(folder: Path) -> set[int]:
-    """The buildings a bulk folder holds, read from its `bldg_id` column alone."""
-
-    def ids_of(path: Path) -> list[int]:
-        return cast(list[int], pq.read_table(path, columns=["bldg_id"]).column("bldg_id").unique().to_pylist())
-
-    with ThreadPoolExecutor(_FOOTER_THREADS) as executor:
-        return {bldg_id for ids in executor.map(ids_of, sorted(folder.glob("*.parquet"))) for bldg_id in ids}
-
-
 def _per_building_name(bldg_id: int, upgrade: str) -> str:
     """The name bsf gives a downloaded load curve file: <building ID>-<upgrade>.parquet."""
     return f"{bldg_id}-{int(upgrade)}.parquet"
-
-
-def _holds_data(folder: Path) -> bool:
-    return folder.is_dir() and any(folder.iterdir())
 
 
 def _parse_file_types(file_types: Collection[str] | None) -> list[LoadCurveFileType]:

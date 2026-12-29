@@ -759,6 +759,13 @@ def test_bsf_convert_exits_1_and_says_why_when_the_target_holds_data(release_dir
     assert "--replace" in result.output
 
 
+def test_bsf_convert_exits_1_when_the_folder_does_not_exist(tmp_path: Path) -> None:
+    result = CliRunner().invoke(app, ["convert", str(tmp_path / RELEASE)])
+
+    assert result.exit_code == 1
+    assert "is not a folder" in result.output.replace("\n", "")
+
+
 def test_bsf_convert_narrows_by_state_type_and_upgrade(release_dir: Path) -> None:
     result = runner.invoke(
         app,

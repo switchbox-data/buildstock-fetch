@@ -27,6 +27,7 @@ from buildstock_fetch.bulk import (
     Conversion,
     ConversionError,
     Layout,
+    Location,
     TargetNotEmptyError,
     convert_load_curves,
 )
@@ -267,11 +268,9 @@ def main(  # noqa: C901
 @app.command("convert")
 def convert(
     release_directory: Annotated[
-        Path,
+        str,
         typer.Argument(
-            help='The folder of one release, which holds "load_curve_hourly" and the other file types: e.g. "data/res_2024_amy2018_2"',
-            exists=True,
-            file_okay=False,
+            help='The folder of one release, which holds "load_curve_hourly" and the other file types: e.g. "data/res_2024_amy2018_2", or "s3://my-bucket/data/res_2024_amy2018_2"',
         ),
     ],
     to: Annotated[
@@ -358,7 +357,7 @@ def convert(
         ),
     ] = None,
 ) -> None:
-    """Convert load curves already on disk between the per-building and the bulk layout.
+    """Convert load curves already downloaded between the per-building and the bulk layout, on disk or in S3.
 
     The bulk layout holds each state and upgrade in a few large files, sorted by PUMA.
 
@@ -375,11 +374,12 @@ def convert(
     )
     unit = "buildings" if to == "bulk" else "row groups"
     with Progress(*columns, console=console) as progress:
-        tasks: dict[Path, TaskID] = {}
+        tasks: dict[Location, TaskID] = {}
 
-        def show_progress(folder: Path, done: int, total: int) -> None:
+        def show_progress(folder: Location, done: int, total: int) -> None:
             if folder not in tasks:
-                label = f"{folder.parent.parent.name}/{folder.parent.name}/{folder.name}"
+                # The last three parts: file type, state and upgrade.
+                label = "/".join(re.split(r"[/\\]", str(folder).rstrip("/\\"))[-3:])
                 tasks[folder] = progress.add_task(label, total=total, unit=unit)
             progress.update(tasks[folder], completed=done)
 
@@ -399,7 +399,8 @@ def convert(
                 max_workers=workers,
                 on_progress=show_progress,
             )
-        except (TargetNotEmptyError, BuildingsExistError, ConversionError, ValueError) as error:
+        except (TargetNotEmptyError, BuildingsExistError, ConversionError, ValueError, OSError) as error:
+            # OSError covers a file that can't be read or written, on disk or in S3.
             progress.stop()
             console.print(str(error), style="red", markup=False, highlight=False)
             raise typer.Exit(1) from None
