@@ -31,9 +31,10 @@ from buildstock_fetch.bulk import (
     TargetNotEmptyError,
     convert_load_curves,
 )
-from buildstock_fetch.main import fetch_bldg_data
+from buildstock_fetch.main import FetchResult, fetch_bldg_data
 from buildstock_fetch.main_new import DEFAULT_MAX_TASKS, list_buildings
 from buildstock_fetch.releases import RELEASES, BuildstockReleases
+from buildstock_fetch.shared import FailedDownload
 from buildstock_fetch.types import (
     FileType,
     ReleaseVersion,
@@ -152,6 +153,16 @@ def main(  # noqa: C901
     processing_tasks: Annotated[
         int | None, typer.Option("--processing_tasks", help="Number of processing tasks")
     ] = None,
+    redownload: Annotated[
+        bool,
+        typer.Option(
+            "--redownload",
+            help=(
+                "Download every load curve again. Without it, a load curve that is already in the"
+                " output directory is left alone, so running a command again downloads only what is missing"
+            ),
+        ),
+    ] = False,
     loglevel: LogLevelStr = "error",
     logmem: Annotated[bool, typer.Option("--logmem", help="Log memory usage")] = False,
 ) -> None:
@@ -224,7 +235,7 @@ def main(  # noqa: C901
     if not inputs_finalized:
         if not verify_inputs(inputs_final):
             cancel()
-        display_cli_args(inputs_final, tasks, connections, processing_tasks, sample, bldg_ids_file)
+        display_cli_args(inputs_final, tasks, connections, processing_tasks, sample, bldg_ids_file, redownload)
 
     display_download_parameters(inputs_final)
     release = releases.filter_one(**inputs.as_filter())
@@ -251,17 +262,20 @@ def main(  # noqa: C901
 
     # The command only collects the request. fetch_bldg_data, the Python API, does the download.
     with log_memory_every(10) if logmem else contextlib.nullcontext():
-        paths, failed = fetch_bldg_data(
+        result = fetch_bldg_data(
             buildings,
             inputs_final.file_types,
             inputs_final.output_directory,
             max_tasks=tasks,
             max_connections=connections,
             max_processing_tasks=processing_tasks,
+            redownload=redownload,
         )
-    display_download_summary(paths, failed)
-    if failed:
+    display_download_summary(result)
+    if not result.ok:
         # A script that runs bsf has only the exit code to tell that files are missing.
+        # Files NREL does not have are not an error: no run can get them, and they are
+        # warned about above.
         raise typer.Exit(1)
 
 
@@ -678,6 +692,7 @@ def display_cli_args(
     processing_tasks: int | None,
     sample: Sample | None,
     bldg_ids_file: Path | None = None,
+    redownload: bool = False,
 ) -> None:
     console.print("[blue]Paste this in the command line to launch the script again with the same arguments[/]")
     display = (
@@ -700,6 +715,8 @@ def display_cli_args(
         display += f"\\\n\t--sample {0 if sample == 'all' else sample}"
     if bldg_ids_file is not None:
         display += f'\\\n\t--bldg_ids_file "{bldg_ids_file.resolve().as_posix()}"'
+    if redownload:
+        display += "\\\n\t--redownload"
     console.print(display)
     questionary.press_any_key_to_continue().ask()
 
@@ -722,15 +739,46 @@ def display_download_parameters(inputs: InputsFinal) -> None:
 MAX_FAILED_DOWNLOADS_LISTED = 20
 
 
-def display_download_summary(paths: list[Path], failed: list[str]) -> None:
+def display_download_summary(result: FetchResult) -> None:
+    paths, _ = result
     console.print(f"\n[green]Downloaded {len(paths)} files.[/green]")
-    if not failed:
-        return
-    console.print(f"[red]{len(failed)} files could not be downloaded:[/red]")
-    for path in failed[:MAX_FAILED_DOWNLOADS_LISTED]:
-        console.print(f"  {path}", style="red", markup=False, highlight=False)
-    if len(failed) > MAX_FAILED_DOWNLOADS_LISTED:
-        console.print(f"  [red]and {len(failed) - MAX_FAILED_DOWNLOADS_LISTED} more[/red]")
+    if result.already_there:
+        console.print(
+            f"{len(result.already_there)} load curve files were already there and were not downloaded again."
+            " To download them again, add --redownload."
+        )
+    not_found = result.not_found_failures
+    if not_found:
+        console.print(
+            f"[yellow]{len(not_found)} files are missing because NREL does not have them."
+            " Running the command again will not get them:[/yellow]"
+        )
+        _display_paths(not_found, "yellow")
+    processing = result.processing_failures
+    if processing:
+        console.print(
+            f"[red]{len(processing)} files were downloaded but could not be built."
+            " Running the command again will give the same error:[/red]"
+        )
+        _display_paths(processing, "red")
+    # Network failures of load curves, and the failures of the other file types, which have no kind.
+    not_downloaded = [failure for failure in result.failures if failure.kind in ("network", None)]
+    if not_downloaded:
+        console.print(
+            f"[red]{len(not_downloaded)} files could not be downloaded."
+            " Run the same command again to download only what is missing:[/red]"
+        )
+        _display_paths(not_downloaded, "red")
+    for log in result.error_logs:
+        console.print("The load curves that are missing are listed in:")
+        console.print(f"  {log}", markup=False, highlight=False)
+
+
+def _display_paths(failures: list[FailedDownload], style: str) -> None:
+    for failure in failures[:MAX_FAILED_DOWNLOADS_LISTED]:
+        console.print(f"  {failure.path}", style=style, markup=False, highlight=False)
+    if len(failures) > MAX_FAILED_DOWNLOADS_LISTED:
+        console.print(f"  and {len(failures) - MAX_FAILED_DOWNLOADS_LISTED} more", style=style, markup=False)
 
 
 def fetch_building_groups(inputs: InputsFinal) -> list[BuildingsGroup]:

@@ -8,7 +8,8 @@ import pytest
 
 from buildstock_fetch.building_ import Building
 from buildstock_fetch.constants import LOAD_CURVE_COLUMN_AGGREGATION
-from buildstock_fetch.loadcurves import LoadCurve, _load_aggregation_rules, _process_load_curve_aggregate
+from buildstock_fetch.loadcurves import LoadCurve, _load_aggregation_rules, _write_load_curve_aggregate
+from buildstock_fetch.releases import RELEASES
 from buildstock_fetch.types import ReleaseKey, normalize_upgrade_id
 
 VALID_AGGREGATE_FUNCTIONS = {"sum", "mean", "first"}
@@ -200,7 +201,9 @@ def _aggregate_one_hour(tmp_path: Path, release: ReleaseKey, load_curve_type: Lo
     source = tmp_path / "load_curve_15min.parquet"
     pl.DataFrame(data).write_parquet(source)
     building = Building(1, release, normalize_upgrade_id("0"), "NY", None)
-    return pl.read_parquet(_process_load_curve_aggregate(tmp_path, source, load_curve_type, building))
+    target = tmp_path / f"{load_curve_type}.parquet"
+    _write_load_curve_aggregate(target, source, load_curve_type, building)
+    return pl.read_parquet(target)
 
 
 def _first_column_with_rule(release: ReleaseKey, rule: str) -> str:
@@ -291,3 +294,26 @@ def test_amy2018_per_release_mean_columns_are_averaged():
 
     temp_col = next(c for c in result.columns if "temperature" in c)
     assert result[temp_col][0] == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# Every release that offers a curve built from the 15-minute file has a column map
+# ---------------------------------------------------------------------------
+
+
+def test_every_release_that_offers_aggregated_load_curves_has_a_column_map():
+    # Without a map every building is downloaded and then fails, so the request must not be accepted.
+    aggregated = {"load_curve_hourly", "load_curve_daily", "load_curve_monthly"}
+    without_a_map = [
+        release
+        for release in sorted(RELEASES.keys)
+        if aggregated & RELEASES[release].file_types and not (LOAD_CURVE_COLUMN_AGGREGATION / f"{release}.csv").exists()
+    ]
+    assert without_a_map == []
+
+
+@pytest.mark.parametrize("release", sorted(_.stem for _ in ALL_RELEASE_CSVS))
+def test_every_column_map_builds_its_aggregation_rules(release: ReleaseKey):
+    names = pl.read_csv(LOAD_CURVE_COLUMN_AGGREGATION / f"{release}.csv")["name"].to_list()
+    assert "bldg_id" in names
+    assert len(_load_aggregation_rules(release)) == len(names) - names.count("timestamp")

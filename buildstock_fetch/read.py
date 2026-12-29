@@ -17,12 +17,14 @@ from buildstock_fetch.bulk import (
     LOAD_CURVE_FILE_TYPES,
     PUMA_COLUMN,
     Layout,
+    Location,
     _join,
     _open_store,
     _per_building_name,
     _S3Store,
     _Store,
 )
+from buildstock_fetch.download_errors import ERROR_LOG_NAME, parse_error_log
 from buildstock_fetch.explore import DownloadedData, filter_downloads
 from buildstock_fetch.layout_choice import (
     BULK_ONLY_COLUMNS,
@@ -70,6 +72,10 @@ class PerBuildingFilesFasterWarning(UserWarning):
 
 
 @final
+class MissingBuildingsWarning(UserWarning):
+    """A read covers buildings that could not be downloaded, so their rows are not in the result."""
+
+
 class InvalidUpgradeForRelease(ValueError):
     def __init__(self, release: BuildstockRelease, *upgrades: UpgradeID) -> None:
         self.release = release
@@ -323,6 +329,12 @@ class _LoadCurves:
             pl.lit(partition.state).alias("state"),
             pl.lit(int(partition.upgrade), dtype=pl.Int64).alias("upgrade"),
         )
+
+    def error_log(self) -> tuple[Location, pl.DataFrame] | None:
+        """The release folder's error log and where it is. None when the folder has none."""
+        if ERROR_LOG_NAME not in self._store.files(""):
+            return None
+        return self._store.location(ERROR_LOG_NAME), parse_error_log(self._store.read_bytes(ERROR_LOG_NAME))
 
     # --- Choosing ---
 
@@ -887,9 +899,9 @@ class BuildStockRead:
         partitions = self._load_curves.partitions(file_type, self.states)
         selected_upgrades = self._validate_upgrades(file_type, upgrades, partitions)
         selected = [partition for partition in partitions if partition.upgrade in selected_upgrades]
-        frame, choices = self._load_curves.read(
-            file_type, selected, self._listed_buildings(building_ids), columns, layout
-        )
+        listed = self._listed_buildings(building_ids)
+        self._warn_about_missing_buildings(file_type, selected, listed)
+        frame, choices = self._load_curves.read(file_type, selected, listed, columns, layout)
         self.last_layout_choices = choices
         for choice in choices:
             logger.info(choice.describe())
@@ -900,6 +912,47 @@ class BuildStockRead:
         if not partitions:
             raise NoUpgradesFoundError(self.release)
         return self._load_curves.no_rows((selected or partitions)[0], columns)
+
+    def _warn_about_missing_buildings(
+        self, file_type: FileType, partitions: Sequence[_Partition], bldg_ids: Collection[int] | None
+    ) -> None:
+        """Warn when the download's error log lists buildings that this read covers.
+
+        Their rows are not in the data, in either layout: the bulk layout is written from
+        what was downloaded. A total over the result is short by those buildings.
+        """
+        found = self._load_curves.error_log()
+        if found is None:
+            return
+        location, log = found
+        read = pl.DataFrame(
+            [(partition.state, int(partition.upgrade)) for partition in partitions],
+            schema={"state": pl.String, "upgrade": pl.Int64},
+            orient="row",
+        )
+        missing = log.filter(pl.col("file_type") == file_type).join(read, on=["state", "upgrade"], how="semi")
+        if bldg_ids is not None:
+            missing = missing.filter(pl.col("bldg_id").is_in(list(bldg_ids)))
+        if missing.is_empty():
+            return
+        buildings = missing.select("state", "bldg_id").n_unique()
+        why = {
+            "not_found": "that NREL does not have",
+            "network": "whose download failed and may work if it is run again",
+            "processing": "that were downloaded but whose load curve could not be built",
+        }
+        reasons = []
+        for kind, description in why.items():
+            count = missing.filter(pl.col("kind") == kind).select("state", "bldg_id").n_unique()
+            if count:
+                reasons.append(f"{count:,} {description}")
+        message = (
+            f"{file_type}: {buildings:,} of the buildings this read covers could not be downloaded,"
+            f" so their rows are missing ({', '.join(reasons)})."
+            f" They are listed in {location}"
+        )
+        # stacklevel 5 is the line that called read_load_curve_hourly or one of its siblings.
+        warnings.warn(message, MissingBuildingsWarning, stacklevel=5)
 
     def _listed_buildings(self, building_ids: Collection[int] | None) -> set[int] | None:
         """The buildings to read: the ones listed that are also in the sample. None when buildings aren't filtered.

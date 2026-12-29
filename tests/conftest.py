@@ -69,6 +69,7 @@ class FakeOEDI:
         self.files: dict[str, bytes] = {}
         self.requests: list[tuple[str, str]] = []
         self._failures_left: dict[str, int] = {}
+        self._cut_short_left: dict[str, int] = {}
 
     def add(self, path: str, content: bytes) -> None:
         self.files[path] = content
@@ -81,6 +82,10 @@ class FakeOEDI:
     def fail(self, path: str, times: int) -> None:
         """Answer the next `times` downloads of `path` with a server error."""
         self._failures_left[path] = times
+
+    def cut_short(self, path: str, times: int) -> None:
+        """Answer the next `times` downloads of `path` with the first half of the file, as a damaged download."""
+        self._cut_short_left[path] = times
 
     def count(self, method: str, path: str) -> int:
         return self.requests.count((method, path))
@@ -96,6 +101,9 @@ class FakeOEDI:
             return httpx.Response(503)
         if path not in self.files:
             return httpx.Response(404)
+        if request.method == "GET" and self._cut_short_left.get(path, 0) > 0:
+            self._cut_short_left[path] -= 1
+            return httpx.Response(200, content=self.files[path][: len(self.files[path]) // 2])
         return httpx.Response(200, content=self.files[path])
 
 
@@ -113,7 +121,17 @@ def fake_oedi(monkeypatch: pytest.MonkeyPatch) -> FakeOEDI:
         weather._download_and_process,
     ):
         monkeypatch.setattr(retried.retry, "wait", tenacity.wait_none())
+    monkeypatch.setattr(loadcurves, "expected_rows", rows_in_a_fake_load_curve)
     return server
+
+
+FAKE_LOAD_CURVE_HOURS = 2
+
+
+def rows_in_a_fake_load_curve(release: ReleaseKey, curve: loadcurves.LoadCurve) -> int:
+    """The downloader checks every load curve for a whole year of rows. The made-up ones are two hours long."""
+    rows = {"load_curve_15min": FAKE_LOAD_CURVE_HOURS * 4, "load_curve_hourly": FAKE_LOAD_CURVE_HOURS}
+    return rows.get(curve, 1)
 
 
 def fake_metadata_and_annual_results(buildings: Collection[Building]) -> pl.DataFrame:
@@ -128,7 +146,7 @@ def fake_metadata_and_annual_results(buildings: Collection[Building]) -> pl.Data
     })
 
 
-def fake_load_curve_15min(release: ReleaseKey, bldg_id: int, hours: int = 2) -> pl.DataFrame:
+def fake_load_curve_15min(release: ReleaseKey, bldg_id: int, hours: int = FAKE_LOAD_CURVE_HOURS) -> pl.DataFrame:
     """A 15-minute load curve with every column the release's aggregation rules name."""
     columns = pl.read_csv(LOAD_CURVE_COLUMN_AGGREGATION / f"{release}.csv")["name"].to_list()
     rows = hours * 4

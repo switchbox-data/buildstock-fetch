@@ -31,8 +31,65 @@ from .constants import METADATA_DIR
 from .exception import InvalidProductError, InvalidReleaseNameError
 from .main_new import DEFAULT_MAX_TASKS, download_and_process_all, list_buildings
 from .releases import RELEASES
+from .shared import DownloadResult, FailedDownload
 
 T = TypeVar("T")
+
+
+class FetchResult(tuple[list[Path], list[str]]):
+    """What `fetch_bldg_data` returns: two lists, with the detail behind them as attributes.
+
+    It unpacks as before, `paths, failed = fetch_bldg_data(...)`: the path of every file
+    written, and the path of every file that was attempted and could not be written.
+
+    Attributes:
+        failures: One entry per file in the second list, with the reason, the building,
+            and for load curves the kind: "not_found" when NREL does not have the file,
+            "network" when the download failed, and "processing" when the file was
+            downloaded and the curve could not be built from it. The missing load curves
+            here are the rows of the error log.
+        already_there: The load curves that were not downloaded because a complete copy
+            was already there.
+        error_logs: The error log of each release that has load curves missing.
+    """
+
+    failures: list[FailedDownload]
+    already_there: list[Path]
+    error_logs: list[Path]
+
+    def __new__(cls, result: DownloadResult | None = None) -> "FetchResult":
+        result = result or DownloadResult()
+        self = super().__new__(cls, (result.paths, [str(failure.path) for failure in result.failed]))
+        self.failures = result.failed
+        self.already_there = result.already_there
+        self.error_logs = result.error_logs
+        return self
+
+    @property
+    def ok(self) -> bool:
+        """Whether nothing is missing except files NREL does not have, which no download can get.
+
+        The `bsf` command exits with code 1 when this is False.
+        """
+        return len(self.not_found_failures) == len(self.failures)
+
+    @property
+    def not_found_failures(self) -> list[FailedDownload]:
+        """The load curves NREL does not have."""
+        return [failure for failure in self.failures if failure.kind == "not_found"]
+
+    @property
+    def network_failures(self) -> list[FailedDownload]:
+        """The load curves whose download failed. Running the same request again may get them."""
+        return [failure for failure in self.failures if failure.kind == "network"]
+
+    @property
+    def processing_failures(self) -> list[FailedDownload]:
+        """The load curves that could not be built from a file that was downloaded whole.
+
+        Running the same request again gives the same error.
+        """
+        return [failure for failure in self.failures if failure.kind == "processing"]
 
 
 def _validate_release_name(release_name: str) -> bool:
@@ -132,7 +189,8 @@ def fetch_bldg_data(
     max_tasks: int | None = None,
     max_connections: int | None = None,
     max_processing_tasks: int | None = None,
-) -> tuple[list[Path], list[str]]:
+    redownload: bool = False,
+) -> FetchResult:
     """Download data for a list of buildings.
 
     This is the one way to download. The `bsf` command collects its inputs and calls this
@@ -155,11 +213,21 @@ def fetch_bldg_data(
         max_connections: How many HTTP connections to keep open. Defaults to `max_tasks`.
         max_processing_tasks: How many downloaded files to process at the same time.
             Defaults to the number of CPUs.
+        redownload: Download every load curve again. By default a load curve that is
+            already there, complete, is left alone, so running the same request again
+            downloads only what is missing. The other file types are always downloaded.
 
     Returns:
-        Two lists. The first holds the path of every file written. The second holds the
-        path of every file that was attempted and could not be written; the reason for each
-        is logged. A failed download does not raise.
+        Two lists, as a `FetchResult`. The first holds the path of every file written.
+        The second holds the path of every file that was attempted and could not be
+        written; the reason for each is logged. A failed download does not raise.
+
+        The result's `failures` attribute says of each load curve that failed whether it
+        was not found (NREL does not have the file), a network failure (running the
+        request again may get it) or a processing failure (the file was downloaded and the
+        curve could not be built). `ok` is True when nothing but not-found failures remain.
+        Load curves that are missing are also written to the error log of their release
+        folder, `<output_dir>/<release>/download_errors.csv`, one row per file.
 
         Weather files and trip schedules exist for a few states only. Where a release does
         not have them for a state, nothing is attempted: a warning is logged, and the
@@ -192,7 +260,7 @@ def fetch_bldg_data(
         if not_offered:
             raise UnavailableFileTypeError(building, not_offered[0])
     if not buildings:
-        return [], []
+        return FetchResult()
 
     result = _run(
         download_and_process_all(
@@ -202,9 +270,10 @@ def fetch_bldg_data(
             max_tasks=max_tasks or max_workers or DEFAULT_MAX_TASKS,
             max_connections=max_connections,
             max_processing_tasks=max_processing_tasks,
+            redownload=redownload,
         )
     )
-    return result.paths, [str(failure.path) for failure in result.failed]
+    return FetchResult(result)
 
 
 def _parse_file_types(file_type: Collection[str]) -> set[FileType]:
