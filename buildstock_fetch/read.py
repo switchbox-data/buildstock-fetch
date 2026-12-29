@@ -253,6 +253,15 @@ class BuildStockRead:
         upgrades: str | Collection[str] | None = None,
         building_ids: Collection[int] | None = None,
     ) -> pl.LazyFrame:
+        """Read one file type of the downloaded data as a LazyFrame.
+
+        Args:
+            file_type: The file type to read, such as "metadata" or "load_curve_hourly".
+            upgrades: The upgrade or upgrades to read. If None, every upgrade found on disk.
+            building_ids: Only return these buildings. If None, buildings are not filtered.
+                An empty list returns no rows, with the usual columns. With `sample_n`,
+                only the buildings that are both in this list and in the sample are returned.
+        """
         if "metadata" not in self.release.file_types:
             raise FileTypeNotAvailableError(self.release, file_type)
 
@@ -336,10 +345,12 @@ class BuildStockRead:
             building_id_sets.append(set(self.sampled_buildings))
 
         if building_id_sets:
-            # Intersect all building ID sets and apply single filter
-            combined_ids = set.intersection(*building_id_sets) if len(building_id_sets) > 1 else building_id_sets[0]
-            if combined_ids:
-                lf = lf.filter(pl.col("bldg_id").is_in(list(combined_ids)))
+            # Intersect all building ID sets and apply single filter.
+            # The filter is applied even when no building is left: an empty list of buildings,
+            # or a list with no building in the sample, means "no rows". Only leaving
+            # building_ids out (None) means "don't filter by building".
+            combined_ids = set.intersection(*building_id_sets)
+            lf = lf.filter(pl.col("bldg_id").is_in(sorted(combined_ids)))
 
         return lf
 

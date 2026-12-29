@@ -7,6 +7,7 @@ import pytest
 from buildstock_fetch.main_new import download_and_process_all, list_buildings
 from buildstock_fetch.read import BuildStockRead, FileTypeNotAvailableError, NoUpgradesFoundError
 from buildstock_fetch.types import normalize_upgrade_id
+from tests.test_bulk import write_per_building
 
 
 @pytest.fixture
@@ -211,3 +212,90 @@ async def test_sampling_with_seed(target_folder: Path):
 
     # Should have same sampled buildings
     assert bsr1.sampled_buildings == bsr2.sampled_buildings
+
+
+# --- Filtering by building. These tests are offline: they read made-up files. ---
+
+RELEASE = "res_2024_amy2018_2"
+BLDG_IDS = list(range(101, 121))
+
+
+@pytest.fixture
+def downloaded(tmp_path: Path) -> Path:
+    """A data folder with metadata and hourly load curves for twenty NY buildings, upgrade 0."""
+    release_dir = tmp_path / RELEASE
+    write_per_building(release_dir, BLDG_IDS, state="NY")
+    metadata_dir = release_dir / "metadata" / "state=NY" / "upgrade=00"
+    metadata_dir.mkdir(parents=True)
+    pl.DataFrame({
+        "bldg_id": pl.Series(BLDG_IDS, dtype=pl.Int64),
+        "in.county": ["G3600010"] * len(BLDG_IDS),
+    }).write_parquet(metadata_dir / "metadata.parquet")
+    return tmp_path
+
+
+def buildings_read(frame: pl.LazyFrame) -> list[int]:
+    return sorted(frame.select("bldg_id").unique().collect()["bldg_id"].to_list())
+
+
+@pytest.mark.parametrize("file_type", ["metadata", "load_curve_hourly"])
+def test_no_building_list_reads_every_building(downloaded: Path, file_type: str) -> None:
+    bsr = BuildStockRead(data_path=downloaded, release=RELEASE, states="NY")
+
+    assert buildings_read(bsr.read_parquets(file_type, upgrades="0")) == BLDG_IDS
+    assert buildings_read(bsr.read_parquets(file_type, upgrades="0", building_ids=None)) == BLDG_IDS
+
+
+@pytest.mark.parametrize("file_type", ["metadata", "load_curve_hourly"])
+def test_empty_building_list_reads_no_rows_but_keeps_the_columns(downloaded: Path, file_type: str) -> None:
+    bsr = BuildStockRead(data_path=downloaded, release=RELEASE, states="NY")
+    everything = bsr.read_parquets(file_type, upgrades="0").collect()
+
+    nothing = bsr.read_parquets(file_type, upgrades="0", building_ids=[]).collect()
+
+    assert everything.height > 0
+    assert nothing.height == 0
+    assert nothing.schema == everything.schema
+
+
+def test_empty_building_list_through_the_named_readers(downloaded: Path) -> None:
+    bsr = BuildStockRead(data_path=downloaded, release=RELEASE, states="NY")
+
+    assert bsr.read_load_curve_hourly(upgrades="0", building_ids=[]).collect().height == 0
+    assert bsr.read_metadata(upgrades="0", building_ids=[]).collect().height == 0
+    # Any empty collection counts, not only a list.
+    assert bsr.read_load_curve_hourly(upgrades="0", building_ids=set()).collect().height == 0
+
+
+@pytest.mark.parametrize("file_type", ["metadata", "load_curve_hourly"])
+def test_building_list_reads_only_those_buildings(downloaded: Path, file_type: str) -> None:
+    bsr = BuildStockRead(data_path=downloaded, release=RELEASE, states="NY")
+
+    assert buildings_read(bsr.read_parquets(file_type, upgrades="0", building_ids=[105, 101, 999])) == [101, 105]
+    assert buildings_read(bsr.read_parquets(file_type, upgrades="0", building_ids=[999])) == []
+
+
+@pytest.mark.parametrize("file_type", ["metadata", "load_curve_hourly"])
+def test_building_list_outside_the_sample_reads_no_rows(downloaded: Path, file_type: str) -> None:
+    bsr = BuildStockRead(data_path=downloaded, release=RELEASE, states="NY", sample_n=5, random=1)
+    sample = sorted(bsr.sampled_buildings or [])
+    outside = sorted(set(BLDG_IDS) - set(sample))
+    assert len(sample) == 5
+
+    everything = bsr.read_parquets(file_type, upgrades="0").collect()
+    nothing = bsr.read_parquets(file_type, upgrades="0", building_ids=outside).collect()
+
+    assert buildings_read(everything.lazy()) == sample
+    assert nothing.height == 0
+    assert nothing.schema == everything.schema
+
+
+def test_sample_and_building_list_read_the_buildings_in_both(downloaded: Path) -> None:
+    bsr = BuildStockRead(data_path=downloaded, release=RELEASE, states="NY", sample_n=5, random=1)
+    sample = sorted(bsr.sampled_buildings or [])
+    outside = sorted(set(BLDG_IDS) - set(sample))
+
+    partly_in_sample = [sample[0], sample[1], outside[0]]
+
+    assert buildings_read(bsr.read_load_curve_hourly(upgrades="0", building_ids=partly_in_sample)) == sample[:2]
+    assert buildings_read(bsr.read_load_curve_hourly(upgrades="0", building_ids=[])) == []
