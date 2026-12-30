@@ -138,9 +138,19 @@ def test_slow_run_all_tests():
             if test_file.exists():
                 shutil.copy2(test_file, temp_test_dir)
 
-        # Run pytest on the copied test files in the temp environment
+        # Run pytest on the copied test files in the temp environment. --basetemp keeps the
+        # tests' temp folders inside this one. Without it pytest uses a shared per-user folder
+        # (pytest-of-<user> in the system temp folder), and stops when another user owns it.
         test_result = subprocess.run(
-            [sys.executable, "-m", "pytest", str(temp_test_dir), "-v", "--disable-recording"],
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                str(temp_test_dir),
+                "-v",
+                "--disable-recording",
+                f"--basetemp={temp_path / 'pytest-tmp'}",
+            ],
             capture_output=True,
             text=True,
             cwd=temp_path,
