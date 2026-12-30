@@ -418,7 +418,7 @@ The load curves that are missing are listed in `download_errors.csv` in the rele
 
 ```
 bldg_id,release,state,upgrade,file_type,kind,error,time,bsf_version
-135603,res_2024_amy2018_2,NY,0,load_curve_hourly,not_found,HTTPStatusError: Client error '404 Not Found' for url ...,2026-12-29T18:04:11+00:00,1.6.7
+135603,res_2024_amy2018_2,NY,0,load_curve_hourly,not_found,HTTPStatusError: Client error '404 Not Found' for url ...,2026-12-29T18:04:11+00:00,1.7.0
 318905,res_2024_amy2018_2,NY,0,load_curve_hourly,network,ReadTimeout: ,2026-12-29T18:11:52+00:00,1.6.7
 ```
 

@@ -128,6 +128,8 @@ def test_slow_run_all_tests():
             "test_building.py",
             "test_types.py",
             "test_read.py",
+            # test_read.py imports a helper from test_bulk.py, so it has to be copied too.
+            "test_bulk.py",
             "test_mixed_upgrade.py",
             "test_scenarios.py",
         ]
