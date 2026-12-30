@@ -21,12 +21,13 @@ from typing_extensions import Never
 
 from buildstock_fetch.building_ import Building
 from buildstock_fetch.bulk import (
+    BULK_FOLDER_SUFFIX,
     DEFAULT_ROWS_PER_FILE,
     DEFAULT_ROWS_PER_ROW_GROUP,
     BuildingsExistError,
     Conversion,
     ConversionError,
-    Layout,
+    ConvertTo,
     Location,
     TargetNotEmptyError,
     convert_load_curves,
@@ -281,24 +282,39 @@ def main(  # noqa: C901
 
 @app.command("convert")
 def convert(
-    release_directory: Annotated[
+    data_directory: Annotated[
         str,
         typer.Argument(
-            help='The folder of one release, which holds "load_curve_hourly" and the other file types: e.g. "data/res_2024_amy2018_2", or "s3://my-bucket/data/res_2024_amy2018_2"',
+            help='The folder that holds the release folders: e.g. "data", or "s3://my-bucket/data"',
+        ),
+    ],
+    release: Annotated[
+        str,
+        typer.Argument(
+            help=(
+                'The name of the release folder inside the data folder, which holds "load_curve_hourly" and the'
+                ' other file types: e.g. "res_2024_amy2018_2", or "res_2024_amy2018_2_sb"'
+            ),
         ),
     ],
     to: Annotated[
-        Layout,
+        ConvertTo,
         typer.Option(
             "--to",
-            help='The layout to write: "bulk" (a few large files, sorted by PUMA) or "per_building" (one file per building)',
+            help=(
+                'The layout to write: "bulk" (a few large files, sorted by PUMA), "per_building" (one file per'
+                ' building), or "both" (whichever of the two each file type, state and upgrade does not have yet)'
+            ),
         ),
     ] = "bulk",
-    release: Annotated[
+    metadata: Annotated[
         str | None,
         typer.Option(
-            "--release",
-            help="The bsf release the load curves came from, e.g. res_2024_amy2018_2. Needed when the folder is not named after it",
+            "--metadata",
+            help=(
+                "When writing the bulk layout, where each building's PUMA is read from, as a path inside the data"
+                ' folder: a metadata folder, or one Parquet file. Default: the release\'s own "metadata" folder'
+            ),
         ),
     ] = None,
     file_types_raw: Annotated[
@@ -343,22 +359,23 @@ def convert(
         str | None,
         typer.Option(
             "--bsf_version",
-            help="With --to bulk, the bsf version that downloaded the files, e.g. 1.6.7. Left empty if not given",
+            help="When writing the bulk layout, the bsf version that downloaded the files, e.g. 1.6.7. Left empty if not given",
         ),
     ] = None,
     rows_per_row_group: Annotated[
-        int, typer.Option("--rows_per_row_group", help="With --to bulk, the most rows in a row group", min=1)
+        int,
+        typer.Option("--rows_per_row_group", help="When writing the bulk layout, the most rows in a row group", min=1),
     ] = DEFAULT_ROWS_PER_ROW_GROUP,
     rows_per_file: Annotated[
-        int, typer.Option("--rows_per_file", help="With --to bulk, the most rows in a file", min=1)
+        int, typer.Option("--rows_per_file", help="When writing the bulk layout, the most rows in a file", min=1)
     ] = DEFAULT_ROWS_PER_FILE,
     replace: Annotated[
         bool,
         typer.Option(
             "--replace",
             help=(
-                "With --to bulk: delete what a target folder already holds, and write the converted data there. "
-                "With --to per_building: overwrite the files of the buildings being converted"
+                "When writing the bulk layout: delete what a target folder already holds, and write the converted"
+                " data there. When writing per-building files: overwrite the files of the buildings being converted"
             ),
         ),
     ] = False,
@@ -371,7 +388,9 @@ def convert(
         ),
     ] = None,
 ) -> None:
-    """Convert load curves already downloaded between the per-building and the bulk layout, on disk or in S3.
+    """Convert the load curves of one release between the per-building and the bulk layout, on disk or in S3.
+
+    Give the folder that holds the release folders, then the name of the release folder.
 
     The bulk layout holds each state and upgrade in a few large files, sorted by PUMA.
 
@@ -386,22 +405,24 @@ def convert(
         TextColumn("{task.fields[unit]}"),
         TimeElapsedColumn(),
     )
-    unit = "buildings" if to == "bulk" else "row groups"
     with Progress(*columns, console=console) as progress:
         tasks: dict[Location, TaskID] = {}
 
         def show_progress(folder: Location, done: int, total: int) -> None:
             if folder not in tasks:
                 # The last three parts: file type, state and upgrade.
-                label = "/".join(re.split(r"[/\\]", str(folder).rstrip("/\\"))[-3:])
-                tasks[folder] = progress.add_task(label, total=total, unit=unit)
+                parts = re.split(r"[/\\]", str(folder).rstrip("/\\"))[-3:]
+                # Writing the bulk layout counts buildings; writing per-building files counts row groups.
+                unit = "buildings" if parts[0].endswith(BULK_FOLDER_SUFFIX) else "row groups"
+                tasks[folder] = progress.add_task("/".join(parts), total=total, unit=unit)
             progress.update(tasks[folder], completed=done)
 
         try:
             conversion = convert_load_curves(
-                release_directory,
+                data_directory,
+                release,
                 to,
-                release=release,
+                metadata=metadata,
                 file_types=re.split(" +", file_types_raw.strip()) if file_types_raw else None,
                 states=_parse_and_validate_states(states_raw) if states_raw else None,
                 upgrades=_parse_and_validate_upgrade_ids(upgrade_id_raw) if upgrade_id_raw else None,
@@ -421,18 +442,43 @@ def convert(
     display_conversion_summary(conversion, to)
 
 
-def display_conversion_summary(conversion: Conversion, to: Layout) -> None:
-    table = Table(title="Converted to the bulk layout" if to == "bulk" else "Converted to per-building files")
-    for heading in ("File type", "State", "Upgrade", "Buildings", "Files"):
+def display_conversion_summary(conversion: Conversion, to: ConvertTo) -> None:
+    titles = {
+        "bulk": "Converted to the bulk layout",
+        "per_building": "Converted to per-building files",
+        "both": "Converted to the layout that was missing or incomplete",
+    }
+    written_as = {"bulk": "Bulk layout", "per_building": "Per-building files"}
+    table = Table(title=titles[to])
+    for heading in ("File type", "State", "Upgrade", "Written as", "Buildings", "Files"):
         table.add_column(heading)
     for folder in conversion.folders:
-        table.add_row(folder.file_type, folder.state, folder.upgrade, str(folder.buildings), str(folder.files))
+        table.add_row(
+            folder.file_type,
+            folder.state,
+            folder.upgrade,
+            written_as[folder.layout],
+            str(folder.buildings),
+            str(folder.files),
+        )
     console.print(table)
     if conversion.folders:
         console.print("Written to:")
     for folder in conversion.folders:
         console.print(f"  {folder.target}", markup=False, highlight=False, soft_wrap=True)
-    if not conversion.folders:
+    if conversion.already_in_both:
+        console.print(
+            f"{len(conversion.already_in_both)} folder(s) were already stored in both layouts, with the same buildings"
+            " in both, so nothing was written for them."
+        )
+    if conversion.differences:
+        console.print(
+            f"{len(conversion.differences)} folder(s) were stored in both layouts, but not with the same buildings."
+            " Both layouts now hold every building of either:"
+        )
+        for difference in conversion.differences:
+            console.print(f"  {difference}", markup=False, highlight=False, soft_wrap=True)
+    elif not conversion.folders and not conversion.already_in_both:
         console.print("[yellow]None of the requested buildings were found, so nothing was written.[/yellow]")
     not_found = sorted(conversion.bldg_ids_not_found)
     if not_found:

@@ -29,12 +29,13 @@ import contextlib
 import io
 import logging
 import os
+import re
 import shutil
 import threading
 import uuid
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast, get_args
 
@@ -46,36 +47,37 @@ import pyarrow as pa
 import pyarrow.fs
 import pyarrow.parquet as pq
 
-from .constants import METADATA_DIR
-from .releases import RELEASES
-from .types import ReleaseKey, is_valid_release_key
-
 __all__ = [
     "BSF_VERSION_COLUMN",
     "BULK_FOLDER_SUFFIX",
     "DEFAULT_ROWS_PER_FILE",
     "DEFAULT_ROWS_PER_ROW_GROUP",
     "LOAD_CURVE_FILE_TYPES",
+    "METADATA_FOLDER",
     "PUMA_COLUMN",
+    "PUMA_COLUMNS_IN_METADATA",
     "BuildingsExistError",
     "BulkBuilding",
     "BulkFilePlan",
     "Conversion",
     "ConversionError",
+    "ConvertTo",
     "ConvertedFolder",
     "Layout",
+    "LayoutDifference",
     "LoadCurveFileType",
     "Location",
     "TargetNotEmptyError",
     "convert_load_curves",
     "plan_bulk_files",
-    "puma_by_bldg_id",
     "write_bulk_load_curves",
 ]
 
 logger = logging.getLogger(__name__)
 
 Layout = Literal["bulk", "per_building"]
+ConvertTo = Literal["bulk", "per_building", "both"]
+"""What `convert_load_curves` is asked to write. "both" writes whichever layout a folder doesn't have yet."""
 LoadCurveFileType = Literal["load_curve_15min", "load_curve_hourly", "load_curve_daily", "load_curve_monthly"]
 
 LOAD_CURVE_FILE_TYPES: tuple[LoadCurveFileType, ...] = get_args(LoadCurveFileType)
@@ -85,6 +87,12 @@ BULK_FOLDER_SUFFIX = "_bulk"
 """Added to a file type to name its bulk folder: `load_curve_hourly_bulk`."""
 
 PUMA_COLUMN = "in.puma"
+
+METADATA_FOLDER = "metadata"
+"""The folder of a release that holds its metadata, as `state=XX/upgrade=NN/*.parquet`."""
+
+PUMA_COLUMNS_IN_METADATA = ("in.puma", "in.nhgis_puma_gisjoin", "in.resstock_puma_id")
+"""What the releases call the PUMA column in their metadata. The first one a file has is read."""
 BSF_VERSION_COLUMN = "bsf_version"
 
 # Chosen by the benchmark in switchbox-data/rate-design-platform#707. For hourly data (8,760
@@ -97,6 +105,12 @@ DEFAULT_ROWS_PER_FILE = 2_242_560
 DEFAULT_MAX_WORKERS = 4
 
 _ORDER_COLUMN = "__bsf_order"
+
+_OTHER_LAYOUT: dict[Layout, Layout] = {"bulk": "per_building", "per_building": "bulk"}
+# The name bsf gives a per-building file: <building ID>-<upgrade>.parquet.
+_PER_BUILDING_NAME = re.compile(r"(\d+)-(\d+)\.parquet")
+# What a conversion reads, for the message that says none was found. Ends in a space unless empty.
+_SOURCE_NAMES: dict[ConvertTo, str] = {"bulk": "per-building ", "per_building": "bulk ", "both": ""}
 _FOOTER_THREADS = 16
 
 T = TypeVar("T")
@@ -174,6 +188,8 @@ class ConvertedFolder:
     file_type: LoadCurveFileType
     state: str
     upgrade: str
+    layout: Layout
+    """The layout that was written."""
     source: Location
     target: Location
     buildings: int
@@ -188,6 +204,45 @@ class Conversion:
     folders: list[ConvertedFolder]
     bldg_ids_not_found: frozenset[int]
     """The requested building IDs that are in none of the converted folders."""
+    already_in_both: list[Location] = field(default_factory=list)
+    """With `to="both"`: the per-building folders that already had a bulk folder next to them
+    with the same buildings. Nothing was written for them."""
+    differences: list["LayoutDifference"] = field(default_factory=list)
+    """With `to="both"`: the folders that were stored in both layouts, but not with the same
+    buildings. Each was completed, so both layouts now hold every building of either; what
+    was written for that is in `folders`."""
+
+
+@dataclass(frozen=True)
+class LayoutDifference:
+    """A file type, state and upgrade that was stored in both layouts, but not with the same buildings.
+
+    It says what a conversion with `to="both"` found, before it completed both layouts.
+    """
+
+    file_type: LoadCurveFileType
+    state: str
+    upgrade: str
+    per_building: Location
+    bulk: Location
+    in_both: frozenset[int]
+    """The buildings that had a per-building file and were in the bulk layout."""
+    only_in_per_building: frozenset[int]
+    """The buildings that had a per-building file and were not in the bulk layout."""
+    only_in_bulk: frozenset[int]
+    """The buildings that were in the bulk layout and had no per-building file."""
+
+    @property
+    def buildings(self) -> frozenset[int]:
+        """Every building of either layout."""
+        return self.in_both | self.only_in_per_building | self.only_in_bulk
+
+    def __str__(self) -> str:
+        return (
+            f"{self.file_type}, {self.state}, upgrade {int(self.upgrade)}: {len(self.only_in_per_building):,} "
+            f"building(s) had a per-building file and were not in the bulk layout, and {len(self.only_in_bulk):,} "
+            "building(s) were in the bulk layout and had no per-building file"
+        )
 
 
 def plan_bulk_files(
@@ -292,40 +347,12 @@ def write_bulk_load_curves(
     return [store.location(path) for path in written]
 
 
-def puma_by_bldg_id(release: ReleaseKey, state: str) -> dict[int, str | None]:
-    """Look up the PUMA of every building of a release and state, in the building list that ships with bsf.
-
-    Raises:
-        ConversionError: If a building has more than one PUMA. That is the case for the
-            ComStock releases that list a building once per county.
-    """
-    release_obj = RELEASES[release]
-    partition = (
-        METADATA_DIR
-        / f"product={release_obj.product}"
-        / f"release_year={release_obj.year}"
-        / f"weather_file={release_obj.weather}"
-        / f"release_version={release_obj.version}"
-        / f"state={state}"
-    )
-    if not partition.exists():
-        return {}
-    building_list = pl.scan_parquet(str(partition / "*.parquet"), hive_partitioning=False)
-    frame = building_list.select("bldg_id", "puma").unique().collect()
-    if frame["bldg_id"].n_unique() != frame.height:
-        msg = (
-            f"Some buildings of {release} in {state} are in more than one PUMA, so they cannot be sorted by PUMA. "
-            "The bulk layout does not cover this release."
-        )
-        raise ConversionError(msg)
-    return dict(zip(frame["bldg_id"].to_list(), frame["puma"].to_list(), strict=True))
-
-
 def convert_load_curves(  # noqa: C901
-    release_dir: Location,
-    to: Layout = "bulk",
+    data_path: Location,
+    release: str,
+    to: ConvertTo = "bulk",
     *,
-    release: str | None = None,
+    metadata: Location | None = None,
     file_types: Collection[str] | None = None,
     states: Collection[str] | None = None,
     upgrades: Collection[str | int] | None = None,
@@ -339,14 +366,29 @@ def convert_load_curves(  # noqa: C901
 ) -> Conversion:
     """Convert load curves that are already downloaded from one layout to the other, on disk or in S3.
 
+    The load curves are those of one release: the folder named `release` inside `data_path`.
+
     With `to="bulk"`, each `<file type>/state=XX/upgrade=NN/` folder of per-building files
     is written as `<file type>_bulk/state=XX/upgrade=NN/part-*.parquet`. With
     `to="per_building"` it goes the other way, and the two columns the bulk layout adds
-    (`in.puma`, `bsf_version`) are dropped, so the files match what bsf downloads.
+    (`in.puma`, `bsf_version`) are dropped, so the files match what bsf downloads. With
+    `to="both"`, each file type, state and upgrade that is stored in one layout only is
+    written in the other one. One that is already stored in both is checked: if its two
+    layouts hold the same buildings, nothing is written. If they don't, both are completed,
+    so that each holds every building of either. First the buildings that only the bulk
+    layout has get a per-building file. Then, if some buildings had a per-building file
+    only, the bulk folder is written again from the per-building files, in place of the
+    old one. For a building that was in both, that keeps the rows of its per-building
+    file, and the `bsf_version` the old bulk folder recorded for it.
+
+    Writing the bulk layout needs each building's PUMA, which is read from the release's
+    metadata: `<release>/metadata/state=XX/upgrade=NN/*.parquet`, the layout bsf downloads.
+    The metadata of any upgrade of the state will do. If a state has none, the conversion
+    stops before it writes anything.
 
     The source folders are not changed. Everything is first written under a temporary name
-    inside `release_dir`, so a conversion that fails or is interrupted leaves the target as
-    it was:
+    inside the release folder, so a conversion that fails or is interrupted leaves the
+    target as it was:
 
     - A bulk folder is moved into place whole when it is complete. If the target already
       holds data, the conversion stops, unless `replace` is given: then the new folder
@@ -363,101 +405,137 @@ def convert_load_curves(  # noqa: C901
     the conversion again with `replace=True`.
 
     Args:
-        release_dir: The folder of one release, the one that holds `load_curve_hourly/`
-            and the other file types: `./data/res_2024_amy2018_2`, or
-            `"s3://my-bucket/data/res_2024_amy2018_2"`. Pass an S3 location as a string.
-            S3 credentials and region come from the usual AWS settings.
-        to: The layout to write: "bulk" or "per_building".
-        release: The bsf release the load curves came from, such as "res_2024_amy2018_2".
-            Each building's PUMA is taken from that release's building list. Defaults to
-            the name of `release_dir`; pass it when the folder has another name. Only used
-            with `to="bulk"`.
+        data_path: The folder that holds the release folders: `./data`, or
+            `"s3://my-bucket/data"`. Pass an S3 location as a string. S3 credentials and
+            region come from the usual AWS settings.
+        release: The name of the release folder inside `data_path`, the one that holds
+            `load_curve_hourly/` and the other file types. It can have any name: a bsf
+            release such as "res_2024_amy2018_2", or "res_2024_amy2018_2_sb".
+        to: The layout to write: "bulk", "per_building" (one file per building), or "both"
+            (whichever of the two a file type, state and upgrade doesn't have yet).
+        metadata: Where each building's PUMA is read from, when it is not the release's
+            own metadata folder. A path inside `data_path`, such as
+            "res_2024_amy2018_2/metadata" (the full path, starting with `data_path`, is
+            taken too): a metadata folder in the layout bsf downloads, or one Parquet file
+            with a `bldg_id` column and a PUMA column (`in.puma`). Only used when writing
+            the bulk layout.
         file_types: The load curve types to convert. Defaults to every type found.
         states: The states to convert, such as ["NY", "RI"]. Defaults to every state found.
         upgrades: The upgrades to convert, such as ["0", "1"]. Defaults to every upgrade found.
         bldg_ids: Only write these buildings. Only with `to="per_building"`.
         bsf_version: The bsf version that downloaded the per-building files, written to the
             `bsf_version` column. The files themselves don't record it, so the column is
-            left empty unless this is given. Only with `to="bulk"`.
-        rows_per_row_group: The most rows a row group may hold. Only with `to="bulk"`.
-        rows_per_file: The most rows a file may hold. Only with `to="bulk"`.
-        replace: With `to="bulk"`, delete what a target folder already holds and write the
-            converted data in its place. With `to="per_building"`, overwrite the files of
-            the buildings being converted. Without this, the conversion stops before
-            writing anything if it finds such data.
+            left empty unless this is given. Only applies to the bulk layout, so it can't
+            be given with `to="per_building"`.
+        rows_per_row_group: The most rows a row group may hold. Only used when writing the bulk layout.
+        rows_per_file: The most rows a file may hold. Only used when writing the bulk layout.
+        replace: When writing the bulk layout, delete what a target folder already holds
+            and write the converted data in its place. When writing per-building files,
+            overwrite the files of the buildings being converted. Without this, the
+            conversion stops before writing anything if it finds such data.
         max_workers: How many files to work on at the same time. Defaults to 4. Each worker
             holds one row group in memory, and needs about 1.5 GB at the default sizes.
         on_progress: Called as the work advances with the target folder, the steps done and
             the total (buildings when writing bulk, row groups when writing per-building).
 
     Returns:
-        What was written for each file type, state and upgrade, and the requested building
-        IDs that were found nowhere.
+        What was written for each file type, state and upgrade, the requested building
+        IDs that were found nowhere, and with `to="both"` the folders that were already
+        stored in both layouts: those with the same buildings in both, and those that had
+        to be completed.
 
     Raises:
         TargetNotEmptyError: If a bulk target folder already holds data and `replace` is False.
         BuildingsExistError: If buildings to convert already have a per-building file and
             `replace` is False.
-        ConversionError: If there is nothing to convert, a building is not in the
-            release's building list, the files of a folder don't have the same columns,
-            or a request to S3 fails.
+        ConversionError: If there is nothing to convert, a state has no metadata or a
+            building is not in it, the files of a folder don't have the same columns, or
+            a request to S3 fails.
         ValueError: If an argument is not valid.
     """
-    if to not in get_args(Layout):
-        msg = f"to must be one of {get_args(Layout)}, not {to!r}"
+    if to not in get_args(ConvertTo):
+        msg = f"to must be one of {get_args(ConvertTo)}, not {to!r}"
         raise ValueError(msg)
     if to == "per_building" and bsf_version is not None:
         msg = "bsf_version only applies when converting to the bulk layout"
         raise ValueError(msg)
-    if to == "bulk" and bldg_ids is not None:
-        msg = "bldg_ids only applies when converting to per-building files"
+    if to != "per_building" and bldg_ids is not None:
+        msg = 'bldg_ids only applies with to="per_building"'
         raise ValueError(msg)
     selected_types = _parse_file_types(file_types)
+    release_dir = _release_location(data_path, release)
     store = _open_store(release_dir)
     if isinstance(store, _LocalStore) and not store.exists():
-        msg = f"{release_dir} is not a folder"
+        msg = f"There is no release named {release} in {data_path}: {release_dir} is not a folder"
         raise ValueError(msg)
-    release_key = _parse_release(release or store.name) if to == "bulk" else None
+    metadata_path = _metadata_path(data_path, release, metadata)
     wanted = None if bldg_ids is None else frozenset(bldg_ids)
 
-    folders = _find_folders(
+    folders, in_both = _find_folders(
         store,
         to,
         selected_types,
         None if states is None else {state.upper() for state in states},
         None if upgrades is None else {int(upgrade) for upgrade in upgrades},
     )
-    if not folders:
-        source_layout = "per-building" if to == "bulk" else "bulk"
-        msg = f"No {source_layout} load curves to convert were found in {release_dir}"
+    if not folders and not in_both:
+        msg = f"No {_SOURCE_NAMES[to]}load curves to convert were found in {release_dir}"
         raise ConversionError(msg)
+    # A folder stored in both layouts is checked before anything is written, like everything else.
+    same: list[Location] = []
+    to_complete: list[tuple[_Folder, LayoutDifference]] = []
+    for pair, per_building_names in in_both:
+        difference = _compare_layouts(store, pair, per_building_names)
+        if difference is None:
+            same.append(store.location(pair.target))
+        else:
+            logger.info("The two layouts don't hold the same buildings, so both are completed: %s", difference)
+            to_complete.append((pair, difference))
+    bulk_again = [(pair, difference) for pair, difference in to_complete if difference.only_in_per_building]
+
+    pumas: _MetadataPumas | None = None
+    bulk_states = {folder.state for folder in folders if folder.layout == "bulk"} | {
+        pair.state for pair, _ in bulk_again
+    }
+    if bulk_states:
+        pumas = _MetadataPumas(_open_store(data_path), metadata_path)
+        # Read now, so a state without metadata stops the conversion before anything is written.
+        for state in sorted(bulk_states):
+            pumas.of_state(state)
+        for pair, difference in bulk_again:
+            unknown = sorted(difference.buildings - pumas.of_state(pair.state).keys())
+            if unknown:
+                raise _not_in_metadata(store.location(pair.target), pair.state, pumas, unknown)
     if not replace:
-        _stop_if_targets_hold_data(store, folders, to, wanted)
+        _stop_if_targets_hold_data(store, folders, wanted)
 
     converted: list[ConvertedFolder] = []
     found: set[int] = set()
-    for folder in folders:
+
+    def convert(folder: _Folder, only: frozenset[int] | None, versions: dict[int, str] | None = None) -> None:
         scratch = f".bsf-convert-{uuid.uuid4().hex[:12]}"
         new = f"{scratch}/new"
         try:
-            if release_key is not None:
+            if folder.layout == "bulk":
+                assert pumas is not None  # noqa: S101
                 written = _write_as_bulk(
                     store,
                     folder,
                     new,
-                    release_key,
+                    pumas,
                     bsf_version,
+                    versions,
                     rows_per_row_group,
                     rows_per_file,
                     max_workers,
                     on_progress,
                 )
             else:
-                written = _write_as_per_building(store, folder, new, wanted, max_workers, on_progress)
-            found |= written.bldg_ids
+                written = _write_as_per_building(store, folder, new, only, max_workers, on_progress)
+            found.update(written.bldg_ids)
             if not written.bldg_ids:
-                continue
-            if to == "bulk":
+                return
+            if folder.layout == "bulk":
                 store.place_folder(new, folder.target)
             else:
                 store.place_files(new, folder.target)
@@ -467,6 +545,7 @@ def convert_load_curves(  # noqa: C901
             file_type=folder.file_type,
             state=folder.state,
             upgrade=folder.upgrade,
+            layout=folder.layout,
             source=store.location(folder.source),
             target=store.location(folder.target),
             buildings=len(written.bldg_ids),
@@ -478,10 +557,27 @@ def convert_load_curves(  # noqa: C901
         )
         converted.append(result)
 
+    for folder in folders:
+        convert(folder, wanted)
+    for pair, difference in to_complete:
+        # First the per-building files that are missing. After that the per-building folder
+        # holds every building, so the bulk folder can be written again from it alone.
+        if difference.only_in_bulk:
+            convert(pair, difference.only_in_bulk)
+        if difference.only_in_per_building:
+            names = tuple(_per_building_name(bldg_id, pair.upgrade) for bldg_id in sorted(difference.buildings))
+            from_files = _Folder(pair.file_type, pair.state, pair.upgrade, pair.target, pair.source, names, "bulk")
+            convert(from_files, None, _bsf_versions_in_bulk(store, pair))
+
     not_found = frozenset() if wanted is None else wanted - found
     if not_found:
         logger.warning("%d requested building(s) were not found in the converted folders", len(not_found))
-    return Conversion(folders=converted, bldg_ids_not_found=not_found)
+    return Conversion(
+        folders=converted,
+        bldg_ids_not_found=not_found,
+        already_in_both=same,
+        differences=[difference for _, difference in to_complete],
+    )
 
 
 # --- Where the files are: on disk or in S3 ---
@@ -962,6 +1058,8 @@ class _Folder:
     source: str
     target: str
     source_files: tuple[str, ...]
+    layout: Layout
+    """The layout to write."""
 
 
 @dataclass(frozen=True)
@@ -981,45 +1079,77 @@ class _SourceFile:
 
 def _find_folders(
     store: _Store,
-    to: Layout,
+    to: ConvertTo,
     file_types: Sequence[LoadCurveFileType],
     states: set[str] | None,
     upgrades: set[int] | None,
-) -> list[_Folder]:
-    folders = []
+) -> tuple[list[_Folder], list[tuple[_Folder, tuple[str, ...]]]]:
+    """The folders to convert, and with `to="both"` the ones that are already stored in both layouts.
+
+    One that is stored in both is returned as the folder a conversion from bulk to per-building
+    files would have, with the names of its per-building files.
+    """
+    folders: list[_Folder] = []
+    in_both: list[tuple[_Folder, tuple[str, ...]]] = []
+    sources: tuple[Layout, ...] = ("per_building", "bulk") if to == "both" else (_OTHER_LAYOUT[to],)
     for file_type in file_types:
-        per_building, bulk = file_type, f"{file_type}{BULK_FOLDER_SUFFIX}"
-        source_root, target_root = (per_building, bulk) if to == "bulk" else (bulk, per_building)
-        for state_folder in store.subfolders(source_root):
-            state = state_folder.removeprefix("state=")
-            if not state_folder.startswith("state=") or (states is not None and state.upper() not in states):
+        roots: dict[Layout, str] = {"per_building": file_type, "bulk": f"{file_type}{BULK_FOLDER_SUFFIX}"}
+        stored = {source: _partitions(store, roots[source], states, upgrades) for source in sources}
+        for partition in sorted({partition for found in stored.values() for partition in found}):
+            holding = [source for source in sources if partition in stored[source]]
+            source: Layout = "bulk" if len(holding) == len(_OTHER_LAYOUT) else holding[0]
+            target = _OTHER_LAYOUT[source]
+            folder = _Folder(
+                file_type,
+                partition[0].removeprefix("state="),
+                partition[1].removeprefix("upgrade="),
+                _join(roots[source], *partition),
+                _join(roots[target], *partition),
+                stored[source][partition],
+                target,
+            )
+            if len(holding) == len(_OTHER_LAYOUT):
+                in_both.append((folder, stored["per_building"][partition]))
+            else:
+                folders.append(folder)
+    return folders, in_both
+
+
+def _partitions(
+    store: _Store, root: str, states: set[str] | None, upgrades: set[int] | None
+) -> dict[tuple[str, str], tuple[str, ...]]:
+    """The Parquet files of each state and upgrade under a file type's folder, by (state folder, upgrade folder).
+
+    A state and upgrade folder with no Parquet files is left out.
+    """
+    found: dict[tuple[str, str], tuple[str, ...]] = {}
+    for state_folder in store.subfolders(root):
+        state = state_folder.removeprefix("state=")
+        if not state_folder.startswith("state=") or (states is not None and state.upper() not in states):
+            continue
+        for upgrade_folder in store.subfolders(_join(root, state_folder)):
+            upgrade = upgrade_folder.removeprefix("upgrade=")
+            if not upgrade_folder.startswith("upgrade=") or not upgrade.isdigit():
                 continue
-            for upgrade_folder in store.subfolders(_join(source_root, state_folder)):
-                upgrade = upgrade_folder.removeprefix("upgrade=")
-                if not upgrade_folder.startswith("upgrade=") or not upgrade.isdigit():
-                    continue
-                if upgrades is not None and int(upgrade) not in upgrades:
-                    continue
-                source = _join(source_root, state_folder, upgrade_folder)
-                names = tuple(
-                    name for name in store.files(source) if name.endswith(".parquet") and not name.startswith(".")
-                )
-                if names:
-                    target = _join(target_root, state_folder, upgrade_folder)
-                    folders.append(_Folder(file_type, state, upgrade, source, target, names))
-    return folders
+            if upgrades is not None and int(upgrade) not in upgrades:
+                continue
+            names = tuple(
+                name
+                for name in store.files(_join(root, state_folder, upgrade_folder))
+                if name.endswith(".parquet") and not name.startswith(".")
+            )
+            if names:
+                found[state_folder, upgrade_folder] = names
+    return found
 
 
-def _stop_if_targets_hold_data(
-    store: _Store, folders: Sequence[_Folder], to: Layout, wanted: frozenset[int] | None
-) -> None:
+def _stop_if_targets_hold_data(store: _Store, folders: Sequence[_Folder], wanted: frozenset[int] | None) -> None:
     """Raise if the conversion would overwrite data. Called before anything is written."""
     names_in = {folder.target: set(store.files(folder.target)) for folder in folders}
     occupied = [folder for folder in folders if names_in[folder.target]]
-    if to == "bulk":
-        if occupied:
-            raise TargetNotEmptyError([store.location(folder.target) for folder in occupied])
-        return
+    bulk_targets = [folder for folder in occupied if folder.layout == "bulk"]
+    if bulk_targets:
+        raise TargetNotEmptyError([store.location(folder.target) for folder in bulk_targets])
     # Per-building files are added next to the ones already there, so only the buildings
     # that would be written matter.
     existing: dict[Location, list[int]] = {}
@@ -1036,11 +1166,57 @@ def _stop_if_targets_hold_data(
         raise BuildingsExistError(existing)
 
 
+def _compare_layouts(store: _Store, pair: _Folder, per_building_names: Collection[str]) -> LayoutDifference | None:
+    """Check that a folder stored in both layouts holds the same buildings in both. None if it does.
+
+    `pair` is the folder a conversion from bulk to per-building files would have. A building
+    has a per-building file if the folder holds a file with the name bsf gives it, which is
+    how a reader finds it. The rows are not compared.
+    """
+    in_bulk = _bldg_ids_in_bulk(store, pair)
+    in_files = {
+        int(name[1])
+        for name in map(_PER_BUILDING_NAME.fullmatch, per_building_names)
+        if name is not None and int(name[2]) == int(pair.upgrade)
+    }
+    if in_bulk == in_files:
+        return None
+    return LayoutDifference(
+        file_type=pair.file_type,
+        state=pair.state,
+        upgrade=pair.upgrade,
+        per_building=store.location(pair.target),
+        bulk=store.location(pair.source),
+        in_both=frozenset(in_files & in_bulk),
+        only_in_per_building=frozenset(in_files - in_bulk),
+        only_in_bulk=frozenset(in_bulk - in_files),
+    )
+
+
 def _bldg_ids_in_bulk(store: _Store, folder: _Folder) -> set[int]:
     """The buildings a bulk folder holds, read from its `bldg_id` column alone."""
     paths = [_join(folder.source, name) for name in folder.source_files]
     with ThreadPoolExecutor(store.io_threads) as executor:
         return {bldg_id for ids in executor.map(lambda path: _bldg_ids_in_file(store, path), paths) for bldg_id in ids}
+
+
+def _bsf_versions_in_bulk(store: _Store, folder: _Folder) -> dict[int, str]:
+    """The bsf version a bulk folder records for each building. Buildings it records none for are left out."""
+
+    def versions_in(path: str) -> dict[int, str]:
+        parquet_file = store.open_parquet(path)
+        try:
+            if BSF_VERSION_COLUMN not in parquet_file.schema_arrow.names:
+                return {}
+            table = parquet_file.read(columns=["bldg_id", BSF_VERSION_COLUMN])
+        finally:
+            parquet_file.close()
+        recorded = cast(pl.DataFrame, pl.from_arrow(table)).unique().drop_nulls(BSF_VERSION_COLUMN)
+        return dict(zip(recorded["bldg_id"].to_list(), recorded[BSF_VERSION_COLUMN].to_list(), strict=True))
+
+    paths = [_join(folder.source, name) for name in folder.source_files]
+    with ThreadPoolExecutor(store.io_threads) as executor:
+        return {bldg_id: version for found in executor.map(versions_in, paths) for bldg_id, version in found.items()}
 
 
 def _bldg_ids_in_file(store: _Store, path: str) -> list[int]:
@@ -1055,8 +1231,9 @@ def _write_as_bulk(
     store: _Store,
     folder: _Folder,
     new: str,
-    release: ReleaseKey,
+    metadata: "_MetadataPumas",
     bsf_version: str | None,
+    versions: dict[int, str] | None,
     rows_per_row_group: int,
     rows_per_file: int,
     max_workers: int | None,
@@ -1084,15 +1261,10 @@ def _write_as_bulk(
             )
             raise ConversionError(msg)
 
-    pumas = puma_by_bldg_id(release, folder.state)
+    pumas = metadata.of_state(folder.state)
     unknown = sorted(path_of.keys() - pumas.keys())
     if unknown:
-        msg = (
-            f"{len(unknown)} building(s) in {store.location(folder.source)} are not in the building list of "
-            f"{release} for {folder.state}, so their PUMA is unknown: {unknown[:10]}{' ...' if len(unknown) > 10 else ''}. "
-            "If these load curves came from another release, pass it as release= (--release)."
-        )
-        raise ConversionError(msg)
+        raise _not_in_metadata(store.location(folder.source), folder.state, metadata, unknown)
 
     plans = plan_bulk_files(
         [BulkBuilding(bldg_id, pumas[bldg_id]) for bldg_id in path_of],
@@ -1106,10 +1278,28 @@ def _write_as_bulk(
 
         def read_rows(ids: Sequence[int]) -> pl.DataFrame:
             tables = list(readers.map(lambda bldg_id: _read_whole_file(store, path_of[bldg_id]), ids))
-            return cast(pl.DataFrame, pl.from_arrow(pa.concat_tables(tables), rechunk=False))
+            frame = cast(pl.DataFrame, pl.from_arrow(pa.concat_tables(tables), rechunk=False))
+            if versions:
+                # The writer keeps a bsf_version the rows already have. The others get `bsf_version`.
+                recorded = [versions.get(bldg_id, bsf_version) for bldg_id in ids]
+                version = pl.col("bldg_id").replace_strict(
+                    pl.Series(ids, dtype=frame.schema["bldg_id"]), pl.Series(recorded, dtype=pl.String)
+                )
+                frame = frame.with_columns(version.alias(BSF_VERSION_COLUMN))
+            return frame
 
         written = _write_bulk_files(store, new, plans, read_rows, bsf_version, max_workers, progress.advance)
     return _Written(frozenset(path_of), len(written), sum(source.rows for source in sources))
+
+
+def _not_in_metadata(
+    source: Location, state: str, metadata: "_MetadataPumas", unknown: Sequence[int]
+) -> ConversionError:
+    return ConversionError(
+        f"{len(unknown)} building(s) in {source} are not in the metadata for {state} in {metadata.location}, "
+        f"so their PUMA is unknown: {list(unknown[:10])}{' ...' if len(unknown) > 10 else ''}. "
+        "If other metadata lists them, pass where it is as metadata= (--metadata)."
+    )
 
 
 def _read_whole_file(store: _Store, path: str) -> Any:
@@ -1279,14 +1469,120 @@ def _parse_file_types(file_types: Collection[str] | None) -> list[LoadCurveFileT
     return [file_type for file_type in LOAD_CURVE_FILE_TYPES if file_type in file_types]
 
 
-def _parse_release(name: str) -> ReleaseKey:
-    if not is_valid_release_key(name):
-        msg = (
-            f"'{name}' is not a bsf release, so its buildings' PUMAs can't be looked up. "
-            "Pass the release these load curves came from as release= (--release), for example res_2024_amy2018_2."
-        )
+def _release_location(data_path: Location, release: str) -> Location:
+    """Where the folder of a release is: the folder named `release` inside `data_path`."""
+    if not release or release in (".", "..") or "/" in release or "\\" in release:
+        msg = f"release must be the name of a folder in {data_path}, not {release!r}"
         raise ValueError(msg)
-    return name
+    text = str(data_path)
+    if text.startswith("s3://"):
+        inside = text.removeprefix("s3://").strip("/")
+        if not inside:
+            msg = f"{text} has no bucket name"
+            raise ValueError(msg)
+        return f"s3://{inside}/{release}"
+    if text.startswith("s3:/"):
+        # A Path made from an S3 location. `_open_store` says what to pass instead.
+        return f"{text}/{release}"
+    return Path(data_path) / release
+
+
+def _metadata_path(data_path: Location, release: str, metadata: Location | None) -> str:
+    """Where the PUMAs are read from, as a path inside the data folder with "/" between the parts."""
+    if metadata is None:
+        return _join(release, METADATA_FOLDER)
+    text, base = str(metadata), str(data_path).rstrip("/\\")
+    # The full path is taken too, if it is inside the data folder.
+    if text.startswith((f"{base}/", f"{base}\\")):
+        text = text[len(base) + 1 :]
+    parts = [part for part in re.split(r"[/\\]", text) if part]
+    if not parts or ".." in parts or text.startswith(("s3:", "/", "\\")) or Path(text).is_absolute():
+        msg = f"metadata must be a path inside {data_path}, such as {release}/{METADATA_FOLDER}, not {str(metadata)!r}"
+        raise ValueError(msg)
+    return "/".join(parts)
+
+
+class _MetadataPumas:
+    """Each building's PUMA, read from metadata one state at a time and kept.
+
+    The metadata is a folder in the layout bsf downloads (`state=XX/upgrade=NN/*.parquet`),
+    or one Parquet file that lists the buildings of every state. A building's PUMA doesn't
+    depend on the upgrade, so the files of every upgrade of a state are read.
+    """
+
+    def __init__(self, store: _Store, path: str) -> None:
+        self._store, self._path = store, path
+        self._one_file = path.endswith(".parquet")
+        self._read: dict[str, dict[int, str | None]] = {}
+
+    @property
+    def location(self) -> Location:
+        return self._store.location(self._path)
+
+    def of_state(self, state: str) -> dict[int, str | None]:
+        """The PUMA of every building the metadata lists for a state.
+
+        Raises:
+            ConversionError: If there is no metadata for the state, it has no PUMA column,
+                or it gives a building more than one PUMA.
+        """
+        key = "" if self._one_file else state
+        if key not in self._read:
+            self._read[key] = self._pumas(state)
+        return self._read[key]
+
+    def _pumas(self, state: str) -> dict[int, str | None]:
+        paths = [self._path] if self._one_file else self._files_of(state)
+        if not paths:
+            msg = (
+                f"There is no metadata for {state} in {self.location}, so its buildings' PUMAs are unknown, "
+                "and the bulk layout is sorted by PUMA. Download the metadata of this state to that folder, "
+                "or pass where the metadata is as metadata= (--metadata)."
+            )
+            raise ConversionError(msg)
+        try:
+            with ThreadPoolExecutor(self._store.io_threads) as executor:
+                frames = [frame for frame in executor.map(self._pumas_in_file, paths) if frame is not None]
+        except FileNotFoundError as error:
+            msg = f"The metadata file {self.location} was not found"
+            raise ConversionError(msg) from error
+        if not frames:
+            msg = (
+                f"The metadata in {self.location} has no file with a 'bldg_id' column and a PUMA column "
+                f"({', '.join(PUMA_COLUMNS_IN_METADATA)}), so the buildings' PUMAs are unknown."
+            )
+            raise ConversionError(msg)
+        pumas = pl.concat(frames).unique()
+        if pumas["bldg_id"].n_unique() != pumas.height:
+            msg = (
+                f"The metadata in {self.location} gives some buildings more than one PUMA, so they cannot be "
+                "sorted by PUMA. The bulk layout does not cover this release."
+            )
+            raise ConversionError(msg)
+        return dict(zip(pumas["bldg_id"].to_list(), pumas["puma"].to_list(), strict=True))
+
+    def _files_of(self, state: str) -> list[str]:
+        folder = _join(self._path, f"state={state}")
+        return [
+            _join(folder, upgrade_folder, name)
+            for upgrade_folder in self._store.subfolders(folder)
+            if upgrade_folder.startswith("upgrade=")
+            for name in self._store.files(_join(folder, upgrade_folder))
+            if name.endswith(".parquet") and not name.startswith(".")
+        ]
+
+    def _pumas_in_file(self, path: str) -> pl.DataFrame | None:
+        """The `bldg_id` and PUMA columns of one metadata file. None if it doesn't have both."""
+        parquet_file = self._store.open_parquet(path)
+        try:
+            names = parquet_file.schema_arrow.names
+            column = next((name for name in PUMA_COLUMNS_IN_METADATA if name in names), None)
+            if column is None or "bldg_id" not in names:
+                return None
+            frame = cast(pl.DataFrame, pl.from_arrow(parquet_file.read(columns=["bldg_id", column])))
+        finally:
+            parquet_file.close()
+        return frame.select(pl.col("bldg_id").cast(pl.Int64), pl.col(column).cast(pl.String).alias("puma"))
 
 
 def _sort_key(building: BulkBuilding) -> tuple[bool, str, int]:

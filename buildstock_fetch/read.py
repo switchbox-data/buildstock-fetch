@@ -183,7 +183,7 @@ class LayoutNotFoundError(DataNotFoundError):
             f"{self.file_type} for {self.state}, upgrade {self.upgrade} of release {self.release.key} "
             f"is not stored as {_LAYOUT_NAMES[self.layout]}. "
             f'Read it with layout="auto", or write that layout with: '
-            f"bsf convert <release folder> --to {self.layout}"
+            f"bsf convert <data folder> {self.release.key} --to {self.layout}"
         )
 
 
@@ -499,7 +499,9 @@ class _LoadCurves:
             f"bsf --product {release.product} --release_year {release.year} --weather_file {release.weather} "
             f"--release_version {release.version} {chosen} --bldg_ids_file bldg_ids.txt --output_directory"
         )
+        # `bsf convert` takes the folder that holds the release folder, then the release folder's name.
         if isinstance(self._store, _S3Store):
+            data_folder, _, release_folder = str(self._store.location("")).rpartition("/")
             # bsf downloads to a disk, so the files have to be copied to the bucket afterwards.
             upgrade_folder = f"{file_type}/state={partition.state}/{partition.bulk.rsplit('/', 1)[-1]}"
             download = (
@@ -508,14 +510,15 @@ class _LoadCurves:
                 f"  aws s3 sync ./data/{release.key}/{upgrade_folder}/ {self._store.location(upgrade_folder)}/"
             )
         else:
-            download = f"or download them from NREL again:\n  {fetch} {self._release_directory.parent}"
+            data_folder, release_folder = str(self._release_directory.parent), self._release_directory.name
+            download = f"or download them from NREL again:\n  {fetch} {data_folder}"
         message = (
             f"{file_type}, {partition.state}, upgrade {partition.upgrade}: only the bulk layout is stored, "
             f"and per-building files would be much faster for these {buildings:,} buildings. "
             f"Bulk layout: {bulk.describe()}. Per-building files: {per_building.describe()}.\n"
             "To get per-building files for them, save their IDs in a file with one ID per line "
             "(here bldg_ids.txt), then either write them from the bulk layout:\n"
-            f"  bsf convert {self._store.location('')} --to per_building {chosen} --bldg_ids_file bldg_ids.txt\n"
+            f"  bsf convert {data_folder} {release_folder} --to per_building {chosen} --bldg_ids_file bldg_ids.txt\n"
             f"{download}"
         )
         warnings.warn(message, PerBuildingFilesFasterWarning, stacklevel=2)
