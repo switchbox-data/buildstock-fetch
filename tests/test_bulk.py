@@ -1,10 +1,11 @@
 """Tests for the bulk load-curve layout: the writer, and converting a folder in both directions.
 
-Everything here is offline. The per-building files are made up, but they belong to real
-Rhode Island buildings of res_2024_amy2018_2, so their PUMAs come from the building list
-that ships with bsf.
+Everything here is offline. The per-building files and the metadata are made up, but they
+belong to real Rhode Island buildings of res_2024_amy2018_2, and the metadata gives each
+one the PUMA it has in the building list that ships with bsf.
 """
 
+import functools
 import os
 import shutil
 from datetime import datetime, timedelta
@@ -23,10 +24,10 @@ from buildstock_fetch.bulk import (
     TargetNotEmptyError,
     convert_load_curves,
     plan_bulk_files,
-    puma_by_bldg_id,
     write_bulk_load_curves,
 )
 from buildstock_fetch.cli.main import app
+from buildstock_fetch.layout_choice import release_building_list
 
 RELEASE = "res_2024_amy2018_2"
 STATE = "RI"
@@ -42,6 +43,18 @@ STEP = {
     "load_curve_daily": timedelta(days=1),
     "load_curve_monthly": timedelta(days=31),
 }
+
+
+@functools.cache
+def puma_by_bldg_id(release: str, state: str) -> dict[int, str | None]:
+    """The PUMA of every building of a release and state, in the building list that ships with bsf.
+
+    The tests take real building IDs from it, and give them these PUMAs in the metadata they write.
+    """
+    listed = release_building_list(release)  # type: ignore[arg-type]
+    assert listed is not None
+    in_state = listed.filter(pl.col("state") == state)
+    return dict(zip(in_state["bldg_id"].to_list(), in_state["puma"].to_list(), strict=True))
 
 
 @pytest.fixture(scope="module")
@@ -89,6 +102,27 @@ def write_per_building(
     return folder
 
 
+def write_metadata(
+    release_dir: Path,
+    ids: list[int],
+    state: str = STATE,
+    upgrade: str = "00",
+    pumas: dict[int, str | None] | None = None,
+    puma_column: str = "in.puma",
+    name: str = "metadata.parquet",
+) -> Path:
+    """Write the metadata of some buildings as bsf downloads it, with the two columns the conversion reads."""
+    if pumas is None:
+        pumas = puma_by_bldg_id(RELEASE, state)
+    folder = release_dir / "metadata" / f"state={state}" / f"upgrade={upgrade}"
+    folder.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "bldg_id": pl.Series(ids, dtype=pl.Int64),
+        puma_column: pl.Series([pumas[bldg_id] for bldg_id in ids], dtype=pl.String),
+    }).write_parquet(folder / name)
+    return folder / name
+
+
 def read_folder(folder: Path) -> dict[str, pl.DataFrame]:
     return {path.name: pl.read_parquet(path, hive_partitioning=False) for path in sorted(folder.glob("*.parquet"))}
 
@@ -104,16 +138,17 @@ def scratch_folders(release_dir: Path) -> list[Path]:
 
 @pytest.fixture
 def release_dir(tmp_path: Path, bldg_ids: list[int]) -> Path:
-    """A release folder with hourly per-building files for fifty RI buildings."""
+    """A release folder with hourly per-building files and metadata for fifty RI buildings."""
     folder = tmp_path / RELEASE
     write_per_building(folder, bldg_ids)
+    write_metadata(folder, bldg_ids)
     return folder
 
 
 @pytest.fixture
 def bulk_dir(release_dir: Path) -> Path:
     """The same release folder after converting to the bulk layout with small file and row-group sizes."""
-    convert_load_curves(release_dir, "bulk", **SMALL_SIZES)
+    convert_load_curves(release_dir.parent, release_dir.name, "bulk", **SMALL_SIZES)
     return release_dir / "load_curve_hourly_bulk" / f"state={STATE}" / "upgrade=00"
 
 
@@ -252,7 +287,7 @@ def test_bsf_version_is_empty_unless_given(release_dir: Path, bulk_dir: Path) ->
     assert without.schema["bsf_version"] == pl.String
     assert without["bsf_version"].null_count() == without.height
 
-    convert_load_curves(release_dir, "bulk", bsf_version="1.6.7", replace=True, **SMALL_SIZES)
+    convert_load_curves(release_dir.parent, release_dir.name, "bulk", bsf_version="1.6.7", replace=True, **SMALL_SIZES)
 
     assert pl.concat(read_folder(bulk_dir).values())["bsf_version"].unique().to_list() == ["1.6.7"]
 
@@ -284,7 +319,7 @@ def test_converting_leaves_the_source_files_and_no_scratch_folder(release_dir: P
     source = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
     before = {path.name: path.read_bytes() for path in source.iterdir()}
 
-    conversion = convert_load_curves(release_dir, "bulk", **SMALL_SIZES)
+    conversion = convert_load_curves(release_dir.parent, release_dir.name, "bulk", **SMALL_SIZES)
 
     assert {path.name: path.read_bytes() for path in source.iterdir()} == before
     assert scratch_folders(release_dir) == []
@@ -305,10 +340,11 @@ def test_round_trip_gives_back_exactly_the_files_it_started_from(
 ) -> None:
     release_dir = tmp_path / RELEASE
     per_building = write_per_building(release_dir, bldg_ids, file_type)
+    write_metadata(release_dir, bldg_ids)
     original = read_folder(per_building)
 
-    convert_load_curves(release_dir, "bulk", bsf_version="1.6.7", **SMALL_SIZES)
-    convert_load_curves(release_dir, "per_building", replace=True)
+    convert_load_curves(release_dir.parent, release_dir.name, "bulk", bsf_version="1.6.7", **SMALL_SIZES)
+    convert_load_curves(release_dir.parent, release_dir.name, "per_building", replace=True)
 
     back = read_folder(per_building)
     assert list(back) == list(original)
@@ -323,7 +359,7 @@ def test_bulk_to_per_building_into_an_empty_folder(release_dir: Path, bulk_dir: 
     for path in per_building.iterdir():
         path.unlink()
 
-    conversion = convert_load_curves(release_dir, "per_building")
+    conversion = convert_load_curves(release_dir.parent, release_dir.name, "per_building")
 
     assert read_folder(per_building).keys() == original.keys()
     assert sorted(original) == sorted(f"{bldg_id}-0.parquet" for bldg_id in bldg_ids)
@@ -338,7 +374,9 @@ def test_bulk_to_per_building_for_a_list_of_buildings(release_dir: Path, bulk_di
     shutil.rmtree(per_building)
     wanted = [bldg_ids[0], bldg_ids[17], bldg_ids[49]]
 
-    conversion = convert_load_curves(release_dir, "per_building", bldg_ids=[*wanted, 999_999_999])
+    conversion = convert_load_curves(
+        release_dir.parent, release_dir.name, "per_building", bldg_ids=[*wanted, 999_999_999]
+    )
 
     back = read_folder(per_building)
     assert sorted(back) == sorted(f"{bldg_id}-0.parquet" for bldg_id in wanted)
@@ -360,8 +398,8 @@ def test_per_building_files_are_added_next_to_the_ones_already_there(
     assert len(kept) == BUILDINGS - 6
 
     # One list now and another later, with no --replace: neither touches what is already there.
-    convert_load_curves(release_dir, "per_building", bldg_ids=first_list)
-    convert_load_curves(release_dir, "per_building", bldg_ids=second_list)
+    convert_load_curves(release_dir.parent, release_dir.name, "per_building", bldg_ids=first_list)
+    convert_load_curves(release_dir.parent, release_dir.name, "per_building", bldg_ids=second_list)
 
     back = read_folder(per_building)
     assert back.keys() == original.keys()
@@ -380,7 +418,7 @@ def test_stops_before_writing_when_a_building_to_convert_already_has_a_file(
 
     # bldg_ids[0] has no file, but the two others do.
     with pytest.raises(BuildingsExistError, match=r"2 building\(s\) to convert already have a file") as error:
-        convert_load_curves(release_dir, "per_building", bldg_ids=bldg_ids[:3])
+        convert_load_curves(release_dir.parent, release_dir.name, "per_building", bldg_ids=bldg_ids[:3])
 
     assert error.value.existing == {per_building: bldg_ids[1:3]}
     assert "Other buildings' files are kept" in str(error.value)
@@ -389,7 +427,7 @@ def test_stops_before_writing_when_a_building_to_convert_already_has_a_file(
 
     # The same goes for converting every building back.
     with pytest.raises(BuildingsExistError, match=f"{BUILDINGS - 1} building"):
-        convert_load_curves(release_dir, "per_building")
+        convert_load_curves(release_dir.parent, release_dir.name, "per_building")
 
 
 def test_replace_overwrites_only_the_buildings_being_converted(
@@ -407,7 +445,9 @@ def test_replace_overwrites_only_the_buildings_being_converted(
         if path.name not in {f"{bldg_id}-0.parquet" for bldg_id in wanted}
     }
 
-    conversion = convert_load_curves(release_dir, "per_building", bldg_ids=wanted, replace=True)
+    conversion = convert_load_curves(
+        release_dir.parent, release_dir.name, "per_building", bldg_ids=wanted, replace=True
+    )
 
     back = read_folder(per_building)
     assert back.keys() == original.keys()
@@ -435,7 +475,7 @@ def test_a_failure_while_writing_per_building_files_changes_nothing(
     monkeypatch.setattr(bulk, "_split_row_group", fail_on_the_third_row_group)
 
     with pytest.raises(OSError, match="disk full"):
-        convert_load_curves(release_dir, "per_building", replace=True)
+        convert_load_curves(release_dir.parent, release_dir.name, "per_building", replace=True)
 
     assert {path.name: path.read_bytes() for path in per_building.iterdir()} == before
     assert scratch_folders(release_dir) == []
@@ -445,7 +485,9 @@ def test_a_list_that_matches_no_building_writes_nothing(release_dir: Path, bulk_
     per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
     before = sorted(path.name for path in per_building.iterdir())
 
-    conversion = convert_load_curves(release_dir, "per_building", bldg_ids=[999_999_999], replace=True)
+    conversion = convert_load_curves(
+        release_dir.parent, release_dir.name, "per_building", bldg_ids=[999_999_999], replace=True
+    )
 
     assert conversion.folders == []
     assert conversion.bldg_ids_not_found == frozenset({999_999_999})
@@ -459,7 +501,7 @@ def test_stops_before_writing_when_the_target_holds_data(release_dir: Path, bulk
     before = {path.name: path.read_bytes() for path in bulk_dir.iterdir()}
 
     with pytest.raises(TargetNotEmptyError, match="--replace") as error:
-        convert_load_curves(release_dir, "bulk")
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk")
 
     assert error.value.targets == [bulk_dir]
     assert {path.name: path.read_bytes() for path in bulk_dir.iterdir()} == before
@@ -470,7 +512,7 @@ def test_replace_swaps_the_whole_folder(release_dir: Path, bulk_dir: Path) -> No
     assert len(list(bulk_dir.iterdir())) == 3
 
     # At the default sizes fifty small buildings fit in one file: the two other files must not stay behind.
-    convert_load_curves(release_dir, "bulk", replace=True)
+    convert_load_curves(release_dir.parent, release_dir.name, "bulk", replace=True)
 
     assert [path.name for path in bulk_dir.iterdir()] == ["part-00000.parquet"]
     assert pl.read_parquet(bulk_dir / "part-00000.parquet")["bldg_id"].n_unique() == BUILDINGS
@@ -493,7 +535,7 @@ def test_a_failure_while_writing_leaves_the_target_as_it_was(
     monkeypatch.setattr(bulk, "_row_group_frame", fail_on_the_third_row_group)
 
     with pytest.raises(OSError, match="disk full"):
-        convert_load_curves(release_dir, "bulk", replace=True, **SMALL_SIZES)
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk", replace=True, **SMALL_SIZES)
 
     assert {path.name: path.read_bytes() for path in bulk_dir.iterdir()} == before
     assert scratch_folders(release_dir) == []
@@ -514,7 +556,7 @@ def test_a_failure_while_moving_into_place_puts_the_old_data_back(
     monkeypatch.setattr(os, "rename", fail_to_move_the_new_folder)
 
     with pytest.raises(OSError, match="cannot move"):
-        convert_load_curves(release_dir, "bulk", replace=True)
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk", replace=True)
 
     assert {path.name: path.read_bytes() for path in bulk_dir.iterdir()} == before
     assert scratch_folders(release_dir) == []
@@ -528,18 +570,18 @@ def test_a_failure_leaves_no_new_target_folder(release_dir: Path, monkeypatch: p
     monkeypatch.setattr(bulk, "_row_group_frame", fail)
 
     with pytest.raises(OSError, match="disk full"):
-        convert_load_curves(release_dir, "bulk", **SMALL_SIZES)
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk", **SMALL_SIZES)
 
     assert not (release_dir / "load_curve_hourly_bulk" / f"state={STATE}" / "upgrade=00").exists()
     assert scratch_folders(release_dir) == []
 
 
-def test_building_not_in_the_release_is_an_error(release_dir: Path) -> None:
+def test_building_not_in_the_metadata_is_an_error(release_dir: Path) -> None:
     source = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
     building_frame(999_999_999).write_parquet(source / "999999999-0.parquet")
 
-    with pytest.raises(ConversionError, match=r"not in the building list of res_2024_amy2018_2 for RI.*999999999"):
-        convert_load_curves(release_dir, "bulk")
+    with pytest.raises(ConversionError, match=r"1 building\(s\) in .* are not in the metadata for RI in .*999999999"):
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk")
 
     assert not (release_dir / "load_curve_hourly_bulk").exists()
 
@@ -550,7 +592,7 @@ def test_files_with_different_columns_are_an_error(release_dir: Path, bldg_ids: 
     odd.write_parquet(source / f"{bldg_ids[3]}-0.parquet")
 
     with pytest.raises(ConversionError, match=r"doesn't have the same columns.*Extra columns: \['out.extra'\]"):
-        convert_load_curves(release_dir, "bulk")
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk")
 
 
 def test_a_building_in_two_files_is_an_error(release_dir: Path, bldg_ids: list[int]) -> None:
@@ -558,7 +600,7 @@ def test_a_building_in_two_files_is_an_error(release_dir: Path, bldg_ids: list[i
     building_frame(bldg_ids[0]).write_parquet(source / "copy.parquet")
 
     with pytest.raises(ConversionError, match=f"Building {bldg_ids[0]} is in two files"):
-        convert_load_curves(release_dir, "bulk")
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk")
 
 
 def test_a_file_with_two_buildings_is_an_error(release_dir: Path, bldg_ids: list[int]) -> None:
@@ -567,29 +609,373 @@ def test_a_file_with_two_buildings_is_an_error(release_dir: Path, bldg_ids: list
     two.write_parquet(source / f"{bldg_ids[0]}-0.parquet")
 
     with pytest.raises(ConversionError, match="holds 2 buildings"):
-        convert_load_curves(release_dir, "bulk")
-
-
-def test_county_based_comstock_releases_are_refused() -> None:
-    with pytest.raises(ConversionError, match="more than one PUMA"):
-        puma_by_bldg_id("com_2024_amy2018_2", STATE)
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk")
 
 
 # --- Choosing what to convert ---
 
 
-def test_release_is_needed_when_the_folder_is_not_named_after_one(tmp_path: Path, bldg_ids: list[int]) -> None:
-    release_dir = tmp_path / "res_2024_amy2018_2_sb"
+def test_release_is_the_name_of_a_folder_in_the_data_folder(tmp_path: Path, bldg_ids: list[int]) -> None:
+    for release in (RELEASE, "res_2024_tmy3_2"):
+        write_per_building(tmp_path / release, bldg_ids[:5])
+        write_metadata(tmp_path / release, bldg_ids[:5])
+
+    conversion = convert_load_curves(tmp_path, RELEASE, "bulk")
+
+    # Only the release that was named is converted. A string works as well as a Path.
+    assert [folder.target for folder in conversion.folders] == [
+        tmp_path / RELEASE / "load_curve_hourly_bulk" / f"state={STATE}" / "upgrade=00"
+    ]
+    assert not (tmp_path / "res_2024_tmy3_2" / "load_curve_hourly_bulk").exists()
+    assert convert_load_curves(str(tmp_path), RELEASE, "bulk", replace=True).folders == conversion.folders
+
+
+@pytest.mark.parametrize("release", ["", ".", "..", f"data/{RELEASE}", f"data\\{RELEASE}"])
+def test_release_must_be_a_folder_name_not_a_path(tmp_path: Path, release: str) -> None:
+    with pytest.raises(ValueError, match="release must be the name of a folder"):
+        convert_load_curves(tmp_path, release, "bulk")
+
+
+def test_a_release_that_is_not_in_the_data_folder_is_an_error(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=f"There is no release named {RELEASE} in "):
+        convert_load_curves(tmp_path, RELEASE, "bulk")
+
+
+# --- Where each building's PUMA comes from ---
+
+
+def bulk_pumas(release_dir: Path, upgrade: str = "00") -> dict[int, str | None]:
+    """The PUMA each building is stored under in a bulk folder."""
+    folder = release_dir / "load_curve_hourly_bulk" / f"state={STATE}" / f"upgrade={upgrade}"
+    frame = pl.read_parquet(folder, hive_partitioning=False).select("bldg_id", "in.puma").unique()
+    return dict(zip(frame["bldg_id"].to_list(), frame["in.puma"].to_list(), strict=True))
+
+
+def test_pumas_are_read_from_the_metadata_of_the_release_whatever_its_name(tmp_path: Path, bldg_ids: list[int]) -> None:
+    # Not the PUMAs of the building list that ships with bsf, and not a release bsf knows.
+    pumas: dict[int, str | None] = {bldg_id: f"G9900{index % 4}" for index, bldg_id in enumerate(bldg_ids)}
+    release_dir = tmp_path / "my_copy"
     write_per_building(release_dir, bldg_ids)
+    write_metadata(release_dir, bldg_ids, pumas=pumas)
 
-    with pytest.raises(ValueError, match="'res_2024_amy2018_2_sb' is not a bsf release"):
-        convert_load_curves(release_dir, "bulk")
+    conversion = convert_load_curves(tmp_path, "my_copy", "bulk", **SMALL_SIZES)
 
-    conversion = convert_load_curves(release_dir, "bulk", release=RELEASE)
     assert conversion.folders[0].buildings == BUILDINGS
+    assert bulk_pumas(release_dir) == pumas
+    first_file = pl.read_parquet(conversion.folders[0].target / "part-00000.parquet")  # type: ignore[operator]
+    # Sorted by those PUMAs: the twenty buildings of the first file are the thirteen of one PUMA and seven of the next.
+    assert sorted(first_file["in.puma"].unique().to_list()) == ["G99000", "G99001"]
 
-    # Going back needs no release: the PUMA is already in the files.
-    convert_load_curves(release_dir, "per_building", replace=True)
+
+def test_metadata_of_any_upgrade_of_the_state_will_do(tmp_path: Path, bldg_ids: list[int]) -> None:
+    release_dir = tmp_path / RELEASE
+    write_per_building(release_dir, bldg_ids[:10], upgrade="02")
+    # Half the buildings are listed in the metadata of upgrade 0, the others in that of upgrade 1.
+    write_metadata(release_dir, bldg_ids[:5], upgrade="00")
+    write_metadata(release_dir, bldg_ids[5:10], upgrade="01")
+
+    convert_load_curves(tmp_path, RELEASE, "bulk")
+
+    assert bulk_pumas(release_dir, "02").keys() == set(bldg_ids[:10])
+
+
+def test_a_building_listed_in_two_metadata_files_needs_the_same_puma_in_both(
+    tmp_path: Path, bldg_ids: list[int], ri_pumas: dict[int, str | None]
+) -> None:
+    release_dir = tmp_path / RELEASE
+    write_per_building(release_dir, bldg_ids[:10])
+    write_metadata(release_dir, bldg_ids[:10])
+    write_metadata(release_dir, bldg_ids[:10], name="metadata-sb.parquet")
+
+    convert_load_curves(tmp_path, RELEASE, "bulk")
+    assert bulk_pumas(release_dir) == {bldg_id: ri_pumas[bldg_id] for bldg_id in bldg_ids[:10]}
+
+    elsewhere: dict[int, str | None] = dict.fromkeys(bldg_ids[:10], "G99000")
+    write_metadata(release_dir, bldg_ids[:10], upgrade="01", pumas=elsewhere)
+    with pytest.raises(ConversionError, match="gives some buildings more than one PUMA"):
+        convert_load_curves(tmp_path, RELEASE, "bulk", replace=True)
+
+
+def test_the_puma_column_has_another_name_in_some_releases(tmp_path: Path, bldg_ids: list[int]) -> None:
+    release_dir = tmp_path / RELEASE
+    write_per_building(release_dir, bldg_ids[:10])
+    write_metadata(release_dir, bldg_ids[:10], puma_column="in.nhgis_puma_gisjoin")
+
+    convert_load_curves(tmp_path, RELEASE, "bulk")
+
+    assert None not in bulk_pumas(release_dir).values()
+
+
+def test_a_state_without_metadata_stops_the_conversion_before_anything_is_written(
+    tmp_path: Path, bldg_ids: list[int]
+) -> None:
+    release_dir = tmp_path / RELEASE
+    write_per_building(release_dir, bldg_ids[:5])
+    write_metadata(release_dir, bldg_ids[:5])
+    write_per_building(release_dir, sorted(puma_by_bldg_id(RELEASE, "VT"))[:5], state="VT")
+
+    with pytest.raises(ConversionError, match=r"There is no metadata for VT in .*metadata"):
+        convert_load_curves(tmp_path, RELEASE, "bulk")
+
+    # Rhode Island has metadata and comes first, but it is not converted either.
+    assert not (release_dir / "load_curve_hourly_bulk").exists()
+    assert scratch_folders(release_dir) == []
+    assert [folder.state for folder in convert_load_curves(tmp_path, RELEASE, "bulk", states=["RI"]).folders] == ["RI"]
+
+
+def test_metadata_without_a_puma_column_is_an_error(tmp_path: Path, bldg_ids: list[int]) -> None:
+    release_dir = tmp_path / RELEASE
+    write_per_building(release_dir, bldg_ids[:5])
+    write_metadata(release_dir, bldg_ids[:5], puma_column="in.county")
+
+    with pytest.raises(ConversionError, match="has no file with a 'bldg_id' column and a PUMA column"):
+        convert_load_curves(tmp_path, RELEASE, "bulk")
+
+
+def test_metadata_can_be_read_from_somewhere_else_in_the_data_folder(tmp_path: Path, bldg_ids: list[int]) -> None:
+    # A copy of a release that has load curves only. The release it was copied from has the metadata.
+    write_per_building(tmp_path / "my_copy", bldg_ids[:10])
+    one_file = write_metadata(tmp_path / RELEASE, bldg_ids[:10])
+    with pytest.raises(ConversionError, match=r"There is no metadata for RI in .*my_copy.metadata"):
+        convert_load_curves(tmp_path, "my_copy", "bulk")
+
+    # A metadata folder, by its path inside the data folder or by its full path, or one file.
+    for metadata in (
+        f"{RELEASE}/metadata",
+        tmp_path / RELEASE / "metadata",
+        str(tmp_path / RELEASE / "metadata") + "/",
+        one_file.relative_to(tmp_path).as_posix(),
+    ):
+        conversion = convert_load_curves(tmp_path, "my_copy", "bulk", metadata=metadata, replace=True)
+        assert conversion.folders[0].buildings == 10
+
+    # Going back needs no metadata: the PUMA is already in the files.
+    convert_load_curves(tmp_path, "my_copy", "per_building", replace=True)
+
+
+@pytest.mark.parametrize("metadata", ["/somewhere/else/metadata", "../other/metadata", "s3://bucket/metadata", "/"])
+def test_metadata_must_be_inside_the_data_folder(release_dir: Path, metadata: str) -> None:
+    with pytest.raises(ValueError, match="metadata must be a path inside"):
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk", metadata=metadata)
+
+
+def test_a_metadata_file_that_does_not_exist_is_an_error(release_dir: Path) -> None:
+    with pytest.raises(ConversionError, match=r"The metadata file .*nowhere.parquet was not found"):
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk", metadata="nowhere.parquet")
+
+    assert not (release_dir / "load_curve_hourly_bulk").exists()
+
+
+# --- Converting to whichever layout is missing ---
+
+
+def test_both_writes_the_layout_each_folder_does_not_have_yet(tmp_path: Path, bldg_ids: list[int]) -> None:
+    release_dir = tmp_path / RELEASE
+    # Upgrade 0 is stored per building only, upgrade 1 in the bulk layout only, upgrade 2 in both.
+    for upgrade in ("00", "01", "02"):
+        write_per_building(release_dir, bldg_ids[:10], upgrade=upgrade)
+    write_metadata(release_dir, bldg_ids[:10])
+    convert_load_curves(tmp_path, RELEASE, "bulk", upgrades=[1, 2], **SMALL_SIZES)
+    shutil.rmtree(release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=01")
+    before = {
+        upgrade: read_folder(release_dir / "load_curve_hourly" / f"state={STATE}" / f"upgrade={upgrade}")
+        for upgrade in ("00", "02")
+    }
+
+    conversion = convert_load_curves(tmp_path, RELEASE, "both", **SMALL_SIZES)
+
+    assert [(folder.upgrade, folder.layout, folder.buildings) for folder in conversion.folders] == [
+        ("00", "bulk", 10),
+        ("01", "per_building", 10),
+    ]
+    assert conversion.already_in_both == [release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=02"]
+    for upgrade in ("00", "01", "02"):
+        per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / f"upgrade={upgrade}"
+        bulk_folder = release_dir / "load_curve_hourly_bulk" / f"state={STATE}" / f"upgrade={upgrade}"
+        assert len(read_folder(per_building)) == 10
+        assert pl.read_parquet(bulk_folder, hive_partitioning=False)["bldg_id"].n_unique() == 10
+    # The files that were already there are the ones the new ones were made from, and are unchanged.
+    for upgrade, files in before.items():
+        after = read_folder(release_dir / "load_curve_hourly" / f"state={STATE}" / f"upgrade={upgrade}")
+        assert after.keys() == files.keys()
+        assert all(after[name].equals(files[name]) for name in files)
+
+    # A second run finds nothing left to do, and that is not an error.
+    again = convert_load_curves(tmp_path, RELEASE, "both")
+    assert again.folders == []
+    assert len(again.already_in_both) == 3
+
+
+def test_both_gives_back_the_files_bsf_downloaded(release_dir: Path, bulk_dir: Path) -> None:
+    per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
+    original = read_folder(per_building)
+    shutil.rmtree(per_building)
+
+    conversion = convert_load_curves(release_dir.parent, release_dir.name, "both")
+
+    assert [folder.layout for folder in conversion.folders] == ["per_building"]
+    written = read_folder(per_building)
+    assert written.keys() == original.keys()
+    assert all(written[name].equals(original[name]) for name in original)
+
+
+def test_both_takes_a_bsf_version_but_no_list_of_buildings(tmp_path: Path, bldg_ids: list[int]) -> None:
+    release_dir = tmp_path / RELEASE
+    write_per_building(release_dir, bldg_ids[:10])
+    write_metadata(release_dir, bldg_ids[:10])
+
+    # A list of buildings would leave one layout with fewer buildings than the other.
+    with pytest.raises(ValueError, match="bldg_ids only applies"):
+        convert_load_curves(tmp_path, RELEASE, "both", bldg_ids=bldg_ids[:2])
+    convert_load_curves(tmp_path, RELEASE, "both", bsf_version="1.6.7", **SMALL_SIZES)
+
+    bulk_folder = release_dir / "load_curve_hourly_bulk" / f"state={STATE}" / "upgrade=00"
+    assert pl.read_parquet(bulk_folder, hive_partitioning=False)["bsf_version"].unique().to_list() == ["1.6.7"]
+
+
+def test_both_needs_metadata_only_for_what_it_writes_in_the_bulk_layout(tmp_path: Path, bldg_ids: list[int]) -> None:
+    release_dir = tmp_path / RELEASE
+    write_per_building(release_dir, bldg_ids[:5])
+    write_metadata(release_dir, bldg_ids[:5])
+    convert_load_curves(tmp_path, RELEASE, "bulk")
+    shutil.rmtree(release_dir / "metadata")
+    shutil.rmtree(release_dir / "load_curve_hourly")
+
+    conversion = convert_load_curves(tmp_path, RELEASE, "both")
+    assert [folder.layout for folder in conversion.folders] == ["per_building"]
+
+    # The other way, each building's PUMA has to be looked up.
+    shutil.rmtree(release_dir / "load_curve_hourly_bulk")
+    with pytest.raises(ConversionError, match="There is no metadata for RI"):
+        convert_load_curves(tmp_path, RELEASE, "both")
+    assert scratch_folders(release_dir) == []
+
+
+@pytest.fixture
+def one_more(release_dir: Path, ri_pumas: dict[int, str | None], bldg_ids: list[int]) -> int:
+    """A fifty-first RI building, which the metadata of `release_dir` lists as well. It has no load curve yet."""
+    bldg_id = sorted(ri_pumas)[BUILDINGS]
+    write_metadata(release_dir, [*bldg_ids, bldg_id])
+    return bldg_id
+
+
+def test_both_completes_both_layouts_when_they_hold_different_buildings(
+    release_dir: Path, bldg_ids: list[int], one_more: int, ri_pumas: dict[int, str | None]
+) -> None:
+    per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
+    bulk_dir = release_dir / "load_curve_hourly_bulk" / f"state={STATE}" / "upgrade=00"
+    convert_load_curves(release_dir.parent, release_dir.name, "bulk", bsf_version="1.6.7", **SMALL_SIZES)
+    original = read_folder(per_building)
+    # One building loses its per-building file, and one gets a file that the bulk layout doesn't have.
+    (per_building / f"{bldg_ids[0]}-0.parquet").unlink()
+    building_frame(one_more).write_parquet(per_building / f"{one_more}-0.parquet")
+    kept = {path: path.stat().st_mtime_ns for path in per_building.iterdir()}
+
+    conversion = convert_load_curves(release_dir.parent, release_dir.name, "both", bsf_version="1.7.0", **SMALL_SIZES)
+
+    (difference,) = conversion.differences
+    assert (difference.file_type, difference.state, difference.upgrade) == ("load_curve_hourly", STATE, "00")
+    assert (difference.per_building, difference.bulk) == (per_building, bulk_dir)
+    assert difference.only_in_bulk == {bldg_ids[0]}
+    assert difference.only_in_per_building == {one_more}
+    assert difference.in_both == set(bldg_ids[1:])
+    assert str(difference) == (
+        f"load_curve_hourly, {STATE}, upgrade 0: 1 building(s) had a per-building file and were not in the bulk "
+        "layout, and 1 building(s) were in the bulk layout and had no per-building file"
+    )
+    assert conversion.already_in_both == []
+    # The missing per-building file is written from the bulk layout, then the bulk folder from all 51 files.
+    assert [(folder.layout, folder.buildings, folder.files) for folder in conversion.folders] == [
+        ("per_building", 1, 1),
+        ("bulk", 51, 3),
+    ]
+    every = sorted([*bldg_ids, one_more])
+    after = read_folder(per_building)
+    assert list(after) == sorted(f"{bldg_id}-0.parquet" for bldg_id in every)
+    assert after[f"{bldg_ids[0]}-0.parquet"].equals(original[f"{bldg_ids[0]}-0.parquet"])
+    # The per-building files that were there are not written again.
+    assert {path: path.stat().st_mtime_ns for path in kept} == kept
+    in_bulk = pl.read_parquet(bulk_dir, hive_partitioning=False)
+    assert sorted(in_bulk["bldg_id"].unique().to_list()) == every
+    assert in_bulk.height == ROWS * 51
+    assert bulk_pumas(release_dir) == {bldg_id: ri_pumas[bldg_id] for bldg_id in every}
+    # A building keeps the bsf version the old bulk folder recorded. The new one gets the version given now.
+    versions = in_bulk.select("bldg_id", "bsf_version").unique()
+    assert dict(zip(versions["bldg_id"].to_list(), versions["bsf_version"].to_list(), strict=True)) == {
+        **dict.fromkeys(bldg_ids, "1.6.7"),
+        one_more: "1.7.0",
+    }
+    assert scratch_folders(release_dir) == []
+
+    # Now the two match.
+    again = convert_load_curves(release_dir.parent, release_dir.name, "both")
+    assert (again.folders, again.differences) == ([], [])
+    assert again.already_in_both == [per_building]
+
+
+def test_both_leaves_the_bulk_folder_alone_when_only_per_building_files_are_missing(
+    tmp_path: Path, bldg_ids: list[int]
+) -> None:
+    release_dir = tmp_path / RELEASE
+    write_per_building(release_dir, bldg_ids[:10], upgrade="00")
+    write_per_building(release_dir, bldg_ids[:10], upgrade="01")
+    write_metadata(release_dir, bldg_ids[:10])
+    convert_load_curves(tmp_path, RELEASE, "bulk", upgrades=[0], **SMALL_SIZES)
+    per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
+    bulk_dir = release_dir / "load_curve_hourly_bulk" / f"state={STATE}" / "upgrade=00"
+    (per_building / f"{bldg_ids[3]}-0.parquet").unlink()
+    # Nothing has to be looked up to write per-building files, so the metadata isn't needed for upgrade 0.
+    bulk_before = {path: path.stat().st_mtime_ns for path in bulk_dir.iterdir()}
+
+    conversion = convert_load_curves(tmp_path, RELEASE, "both", **SMALL_SIZES)
+
+    # Upgrade 1 had no bulk folder and gets one. Upgrade 0 gets the one per-building file it was missing.
+    assert [(folder.upgrade, folder.layout, folder.buildings) for folder in conversion.folders] == [
+        ("01", "bulk", 10),
+        ("00", "per_building", 1),
+    ]
+    assert [(difference.upgrade, difference.only_in_bulk) for difference in conversion.differences] == [
+        ("00", {bldg_ids[3]})
+    ]
+    assert len(read_folder(per_building)) == 10
+    assert {path: path.stat().st_mtime_ns for path in bulk_dir.iterdir()} == bulk_before
+
+
+def test_both_stops_before_writing_when_a_building_to_add_to_bulk_is_not_in_the_metadata(
+    release_dir: Path, bulk_dir: Path, bldg_ids: list[int]
+) -> None:
+    per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
+    (per_building / f"{bldg_ids[0]}-0.parquet").unlink()
+    building_frame(999_999_999).write_parquet(per_building / "999999999-0.parquet")
+    before = {path: path.stat().st_mtime_ns for folder in (per_building, bulk_dir) for path in folder.iterdir()}
+
+    with pytest.raises(ConversionError, match=r"1 building\(s\) in .* are not in the metadata for RI.*999999999"):
+        convert_load_curves(release_dir.parent, release_dir.name, "both")
+
+    # Not even the per-building file that could have been written.
+    assert {path: path.stat().st_mtime_ns for folder in (per_building, bulk_dir) for path in folder.iterdir()} == before
+
+
+def test_a_file_that_is_not_named_as_bsf_names_it_is_not_a_buildings_file(
+    release_dir: Path, bulk_dir: Path, bldg_ids: list[int]
+) -> None:
+    per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
+    # A reader looks for <building ID>-<upgrade>.parquet, so it would not find this building's file.
+    (per_building / f"{bldg_ids[0]}-0.parquet").rename(per_building / f"{bldg_ids[0]}-1.parquet")
+
+    conversion = convert_load_curves(release_dir.parent, release_dir.name, "both")
+
+    assert [difference.only_in_bulk for difference in conversion.differences] == [{bldg_ids[0]}]
+    assert conversion.differences[0].only_in_per_building == set()
+    assert [(folder.layout, folder.buildings) for folder in conversion.folders] == [("per_building", 1)]
+    assert (per_building / f"{bldg_ids[0]}-0.parquet").exists()
+
+
+def test_both_with_no_load_curves_at_all_is_an_error(tmp_path: Path) -> None:
+    (tmp_path / RELEASE / "metadata").mkdir(parents=True)
+
+    with pytest.raises(ConversionError, match="No load curves to convert were found"):
+        convert_load_curves(tmp_path, RELEASE, "both")
 
 
 def test_converts_every_type_state_and_upgrade_found_unless_narrowed(tmp_path: Path, bldg_ids: list[int]) -> None:
@@ -599,9 +985,11 @@ def test_converts_every_type_state_and_upgrade_found_unless_narrowed(tmp_path: P
     write_per_building(release_dir, bldg_ids[:5], "load_curve_monthly", upgrade="00")
     vt_ids = sorted(puma_by_bldg_id(RELEASE, "VT"))[:5]
     write_per_building(release_dir, vt_ids, "load_curve_hourly", state="VT")
+    write_metadata(release_dir, bldg_ids[:5])
+    write_metadata(release_dir, vt_ids, state="VT")
 
     def converted(**narrowing: object) -> list[tuple[str, str, str]]:
-        result = convert_load_curves(release_dir, "bulk", replace=True, **narrowing)  # type: ignore[arg-type]
+        result = convert_load_curves(release_dir.parent, release_dir.name, "bulk", replace=True, **narrowing)  # type: ignore[arg-type]
         return [(folder.file_type, folder.state, folder.upgrade) for folder in result.folders]
 
     assert converted() == [
@@ -621,20 +1009,20 @@ def test_converts_every_type_state_and_upgrade_found_unless_narrowed(tmp_path: P
 
 def test_nothing_to_convert_is_an_error(release_dir: Path) -> None:
     with pytest.raises(ConversionError, match="No per-building load curves"):
-        convert_load_curves(release_dir, "bulk", states=["NY"])
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk", states=["NY"])
     with pytest.raises(ConversionError, match="No bulk load curves"):
-        convert_load_curves(release_dir, "per_building")
+        convert_load_curves(release_dir.parent, release_dir.name, "per_building")
 
 
 def test_arguments_that_do_not_fit_the_direction_are_rejected(release_dir: Path) -> None:
     with pytest.raises(ValueError, match="bldg_ids only applies"):
-        convert_load_curves(release_dir, "bulk", bldg_ids=[1])
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk", bldg_ids=[1])
     with pytest.raises(ValueError, match="bsf_version only applies"):
-        convert_load_curves(release_dir, "per_building", bsf_version="1.6.7")
+        convert_load_curves(release_dir.parent, release_dir.name, "per_building", bsf_version="1.6.7")
     with pytest.raises(ValueError, match="Only load curves have a bulk layout"):
-        convert_load_curves(release_dir, "bulk", file_types=["metadata"])
+        convert_load_curves(release_dir.parent, release_dir.name, "bulk", file_types=["metadata"])
     with pytest.raises(ValueError, match="to must be one of"):
-        convert_load_curves(release_dir, "parquet")  # type: ignore[arg-type]
+        convert_load_curves(release_dir.parent, release_dir.name, "parquet")  # type: ignore[arg-type]
 
 
 # --- The writer on its own ---
@@ -715,7 +1103,8 @@ def test_bsf_convert_to_bulk_and_back(release_dir: Path, bldg_ids: list[int]) ->
         app,
         [
             "convert",
-            str(release_dir),
+            str(release_dir.parent),
+            release_dir.name,
             "--bsf_version",
             "1.6.7",
             "--rows_per_row_group",
@@ -733,9 +1122,8 @@ def test_bsf_convert_to_bulk_and_back(release_dir: Path, bldg_ids: list[int]) ->
 
     ids_file = release_dir / "ids.txt"
     ids_file.write_text(f"{bldg_ids[0]}\n{bldg_ids[1]}\n42\n")
-    back = runner.invoke(
-        app, ["convert", str(release_dir), "--to", "per_building", "--bldg_ids_file", str(ids_file), "--replace"]
-    )
+    convert = ["convert", str(release_dir.parent), release_dir.name]
+    back = runner.invoke(app, [*convert, "--to", "per_building", "--bldg_ids_file", str(ids_file), "--replace"])
 
     assert back.exit_code == 0, back.output
     # The two buildings' files are overwritten; the 48 others stay.
@@ -743,16 +1131,14 @@ def test_bsf_convert_to_bulk_and_back(release_dir: Path, bldg_ids: list[int]) ->
     assert read_folder(per_building)[f"{bldg_ids[0]}-0.parquet"].equals(original[f"{bldg_ids[0]}-0.parquet"])
     assert "1 requested building(s) were not found: 42" in back.output
 
-    without_replace = runner.invoke(
-        app, ["convert", str(release_dir), "--to", "per_building", "--bldg_ids_file", str(ids_file)]
-    )
+    without_replace = runner.invoke(app, [*convert, "--to", "per_building", "--bldg_ids_file", str(ids_file)])
 
     assert without_replace.exit_code == 1
     assert "2 building(s) to convert already have a file" in without_replace.output
 
 
 def test_bsf_convert_exits_1_and_says_why_when_the_target_holds_data(release_dir: Path, bulk_dir: Path) -> None:
-    result = runner.invoke(app, ["convert", str(release_dir)])
+    result = runner.invoke(app, ["convert", str(release_dir.parent), release_dir.name])
 
     assert result.exit_code == 1
     assert "already hold data" in result.output
@@ -760,7 +1146,7 @@ def test_bsf_convert_exits_1_and_says_why_when_the_target_holds_data(release_dir
 
 
 def test_bsf_convert_exits_1_when_the_folder_does_not_exist(tmp_path: Path) -> None:
-    result = CliRunner().invoke(app, ["convert", str(tmp_path / RELEASE)])
+    result = CliRunner().invoke(app, ["convert", str(tmp_path), RELEASE])
 
     assert result.exit_code == 1
     assert "is not a folder" in result.output.replace("\n", "")
@@ -769,11 +1155,76 @@ def test_bsf_convert_exits_1_when_the_folder_does_not_exist(tmp_path: Path) -> N
 def test_bsf_convert_narrows_by_state_type_and_upgrade(release_dir: Path) -> None:
     result = runner.invoke(
         app,
-        ["convert", str(release_dir), "--states", "NY", "--file_type", "load_curve_hourly", "--upgrade_id", "0"],
+        [
+            "convert",
+            str(release_dir.parent),
+            release_dir.name,
+            "--states",
+            "NY",
+            "--file_type",
+            "load_curve_hourly",
+            "--upgrade_id",
+            "0",
+        ],
     )
 
     assert result.exit_code == 1
-    assert "No per-building load curves to convert were found" in result.output
+    assert "No per-building load curves to convert were found" in result.output.replace("\n", "")
+
+
+def test_bsf_convert_to_both(release_dir: Path, bldg_ids: list[int]) -> None:
+    per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
+    convert = ["convert", str(release_dir.parent), release_dir.name, "--to", "both"]
+
+    to_bulk = runner.invoke(app, convert)
+    again = runner.invoke(app, convert)
+    shutil.rmtree(per_building)
+    to_per_building = runner.invoke(app, convert)
+
+    assert to_bulk.exit_code == 0, to_bulk.output
+    assert "Bulk layout" in to_bulk.output
+    assert again.exit_code == 0, again.output
+    assert "1 folder(s) were already stored in both layouts, with the same buildings" in again.output.replace("\n", "")
+    assert to_per_building.exit_code == 0, to_per_building.output
+    assert "Per-building files" in to_per_building.output
+    assert len(read_folder(per_building)) == len(bldg_ids)
+
+
+def test_bsf_convert_to_both_completes_layouts_that_hold_different_buildings(
+    release_dir: Path, bulk_dir: Path, bldg_ids: list[int]
+) -> None:
+    per_building = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
+    (per_building / f"{bldg_ids[0]}-0.parquet").unlink()
+
+    result = runner.invoke(app, ["convert", str(release_dir.parent), release_dir.name, "--to", "both"])
+
+    output = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert "1 folder(s) were stored in both layouts, but not with the same buildings" in output
+    assert "0 building(s) had a per-building file and were not in the bulk layout, and 1 building(s) were" in output
+    assert (per_building / f"{bldg_ids[0]}-0.parquet").exists()
+
+
+def test_bsf_convert_reads_pumas_from_the_metadata_it_is_pointed_at(tmp_path: Path, bldg_ids: list[int]) -> None:
+    write_per_building(tmp_path / "my_copy", bldg_ids[:5])
+    write_metadata(tmp_path / RELEASE, bldg_ids[:5])
+    convert = ["convert", str(tmp_path), "my_copy"]
+
+    without = runner.invoke(app, convert)
+    pointed = runner.invoke(app, [*convert, "--metadata", f"{RELEASE}/metadata"])
+
+    assert without.exit_code == 1
+    assert "There is no metadata for RI" in " ".join(without.output.split())
+    assert pointed.exit_code == 0, pointed.output
+
+
+def test_bsf_convert_needs_the_data_folder_and_the_release(release_dir: Path) -> None:
+    # The release folder alone was what the command took before.
+    result = runner.invoke(app, ["convert", str(release_dir)])
+
+    assert result.exit_code == 2
+    assert "Missing argument" in result.output
+    assert "{data_directory} {release}" in result.output
 
 
 def test_bsf_without_a_subcommand_still_takes_its_options() -> None:

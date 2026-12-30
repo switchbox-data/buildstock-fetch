@@ -20,7 +20,7 @@ import pytest
 from typer.testing import CliRunner
 
 from buildstock_fetch import read
-from buildstock_fetch.bulk import BulkBuilding, convert_load_curves, puma_by_bldg_id, write_bulk_load_curves
+from buildstock_fetch.bulk import BulkBuilding, convert_load_curves, write_bulk_load_curves
 from buildstock_fetch.cli.main import app
 from buildstock_fetch.layout_choice import row_group_stats, row_groups_to_read, split_by_puma
 from buildstock_fetch.mixed_upgrade import MixedUpgradeScenario
@@ -31,7 +31,17 @@ from buildstock_fetch.read import (
     PerBuildingFilesFasterWarning,
     UpgradeNotFoundError,
 )
-from tests.test_bulk import BUILDINGS, RELEASE, ROWS, SMALL_SIZES, STATE, building_frame, write_per_building
+from tests.test_bulk import (
+    BUILDINGS,
+    RELEASE,
+    ROWS,
+    SMALL_SIZES,
+    STATE,
+    building_frame,
+    puma_by_bldg_id,
+    write_metadata,
+    write_per_building,
+)
 
 PER_BUILDING = Path("load_curve_hourly") / f"state={STATE}" / "upgrade=00"
 BULK = Path("load_curve_hourly_bulk") / f"state={STATE}" / "upgrade=00"
@@ -57,13 +67,14 @@ def bldg_ids(ri_pumas: dict[int, str | None]) -> list[int]:
 def per_building_only(tmp_path: Path, bldg_ids: list[int]) -> Path:
     """A data folder with hourly per-building files for fifty RI buildings, as a download leaves it."""
     write_per_building(tmp_path / RELEASE, bldg_ids)
+    write_metadata(tmp_path / RELEASE, bldg_ids)
     return tmp_path
 
 
 @pytest.fixture
 def both(per_building_only: Path) -> Path:
     """The same data folder after converting to the bulk layout: 8 buildings per row group, 20 per file."""
-    convert_load_curves(per_building_only / RELEASE, "bulk", **SMALL_SIZES)
+    convert_load_curves(per_building_only, RELEASE, "bulk", **SMALL_SIZES)
     return per_building_only
 
 
@@ -274,14 +285,15 @@ def test_layout_argument_forces_either_layout(both: Path, bldg_ids: list[int]) -
 def test_forcing_a_layout_that_is_not_stored_is_an_error(
     per_building_only: Path, bldg_ids: list[int], tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    with pytest.raises(LayoutNotFoundError, match="bsf convert <release folder> --to bulk"):
+    with pytest.raises(LayoutNotFoundError, match=f"bsf convert <data folder> {RELEASE} --to bulk"):
         reader(per_building_only).read_load_curve_hourly("0", bldg_ids[:5], layout="bulk")
     with pytest.raises(LayoutNotFoundError, match=f"load_curve_hourly for {STATE}, upgrade 0 "):
         reader(per_building_only).read_load_curve_hourly("0", layout="bulk")
 
     other = tmp_path_factory.mktemp("bulk-only")
     write_per_building(other / RELEASE, bldg_ids)
-    convert_load_curves(other / RELEASE, "bulk", **SMALL_SIZES)
+    write_metadata(other / RELEASE, bldg_ids)
+    convert_load_curves(other, RELEASE, "bulk", **SMALL_SIZES)
     shutil.rmtree(other / RELEASE / "load_curve_hourly")
     with pytest.raises(LayoutNotFoundError, match="is not stored as per-building files"):
         reader(other).read_load_curve_hourly("0", bldg_ids[:5], layout="per_building")
@@ -396,7 +408,7 @@ def test_upgrades_are_found_in_either_layout(both: Path, bldg_ids: list[int]) ->
     release_dir = both / RELEASE
     write_per_building(release_dir, bldg_ids[:6], upgrade="01")
     write_per_building(release_dir, bldg_ids[:4], upgrade="02")
-    convert_load_curves(release_dir, "bulk", upgrades=["2"], **SMALL_SIZES)
+    convert_load_curves(release_dir.parent, release_dir.name, "bulk", upgrades=["2"], **SMALL_SIZES)
     shutil.rmtree(release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=02")
     bsr = reader(both)
 
@@ -515,7 +527,7 @@ def test_bulk_folder_that_changes_is_read_again(both: Path, bldg_ids: list[int])
     shutil.rmtree(both / RELEASE / "load_curve_hourly_bulk")
     for path in sorted((both / RELEASE / PER_BUILDING).glob("*.parquet"))[25:]:
         path.unlink()
-    convert_load_curves(both / RELEASE, "bulk", rows_per_row_group=ROWS * 4, rows_per_file=ROWS * 8)
+    convert_load_curves(both, RELEASE, "bulk", rows_per_row_group=ROWS * 4, rows_per_file=ROWS * 8)
     kept = sorted(int(path.name.split("-")[0]) for path in (both / RELEASE / PER_BUILDING).glob("*.parquet"))
 
     frame = bsr.read_load_curve_hourly("0", bldg_ids, layout="bulk").collect()
@@ -550,7 +562,8 @@ def test_states_are_each_read_from_their_own_folders(both: Path, bldg_ids: list[
 @pytest.mark.parametrize("file_type", ["load_curve_15min", "load_curve_daily", "load_curve_monthly"])
 def test_other_load_curve_types_have_both_layouts_too(tmp_path: Path, bldg_ids: list[int], file_type: str) -> None:
     write_per_building(tmp_path / RELEASE, bldg_ids[:12], file_type)
-    convert_load_curves(tmp_path / RELEASE, "bulk", **SMALL_SIZES)
+    write_metadata(tmp_path / RELEASE, bldg_ids[:12])
+    convert_load_curves(tmp_path, RELEASE, "bulk", **SMALL_SIZES)
     bsr = reader(tmp_path)
 
     from_bulk = bsr.read_parquets(file_type, "0", bldg_ids[2:9], layout="bulk")  # type: ignore[arg-type]
@@ -562,9 +575,7 @@ def test_other_load_curve_types_have_both_layouts_too(tmp_path: Path, bldg_ids: 
 
 
 def test_sample_is_read_from_the_bulk_layout(bulk_only: Path, bldg_ids: list[int]) -> None:
-    metadata_dir = bulk_only / RELEASE / "metadata" / f"state={STATE}" / "upgrade=00"
-    metadata_dir.mkdir(parents=True)
-    pl.DataFrame({"bldg_id": pl.Series(bldg_ids, dtype=pl.Int64)}).write_parquet(metadata_dir / "metadata.parquet")
+    # The sample is drawn from the metadata, which lists the fifty buildings.
     bsr = BuildStockRead(bulk_only, RELEASE, states=STATE, sample_n=6, random=3, **ONLY_REQUESTS_COUNT)
 
     frame = bsr.read_load_curve_hourly("0").collect()
@@ -601,7 +612,8 @@ def year_in_bulk_only(tmp_path_factory: pytest.TempPathFactory, bldg_ids: list[i
             **{f"out.{index}.energy_consumption": [rng.random() for _ in range(HOURS)] for index in range(4)},
             "bldg_id": pl.Series([bldg_id] * HOURS, dtype=pl.Int64),
         }).write_parquet(folder / f"{bldg_id}-0.parquet")
-    convert_load_curves(data_path / RELEASE, "bulk", rows_per_row_group=HOURS * 4, rows_per_file=HOURS * 12)
+    write_metadata(data_path / RELEASE, bldg_ids[:24])
+    convert_load_curves(data_path, RELEASE, "bulk", rows_per_row_group=HOURS * 4, rows_per_file=HOURS * 12)
     shutil.rmtree(data_path / RELEASE / "load_curve_hourly")
     return data_path
 
@@ -625,11 +637,10 @@ def test_warns_when_missing_per_building_files_would_be_much_faster(
     # The file it would read is taken to be as large as the bulk layout is per building.
     assert choice.per_building.bytes == pytest.approx(0.3e6 + 64 * 1024, rel=0.15)
     message = str(caught[0].message)
-    release_dir = year_in_bulk_only / RELEASE
     assert f"load_curve_hourly, {STATE}, upgrade 0: only the bulk layout is stored" in message
     assert "per-building files would be much faster for these 1 buildings" in message
     assert (
-        f"  bsf convert {release_dir} --to per_building --file_type load_curve_hourly --states {STATE} "
+        f"  bsf convert {year_in_bulk_only} {RELEASE} --to per_building --file_type load_curve_hourly --states {STATE} "
         "--upgrade_id 0 --bldg_ids_file bldg_ids.txt\n"
     ) in message
     assert message.endswith(
@@ -697,12 +708,8 @@ def test_mixed_upgrade_scenario_reads_load_curves_stored_in_the_bulk_layout(
     release_dir = tmp_path / RELEASE
     for upgrade in ("00", "01"):
         write_per_building(release_dir, bldg_ids[:10], upgrade=upgrade)
-        metadata_dir = release_dir / "metadata" / f"state={STATE}" / f"upgrade={upgrade}"
-        metadata_dir.mkdir(parents=True)
-        pl.DataFrame({"bldg_id": pl.Series(bldg_ids[:10], dtype=pl.Int64)}).write_parquet(
-            metadata_dir / "metadata.parquet"
-        )
-    convert_load_curves(release_dir, "bulk", **SMALL_SIZES)
+        write_metadata(release_dir, bldg_ids[:10], upgrade=upgrade)
+    convert_load_curves(release_dir.parent, release_dir.name, "bulk", **SMALL_SIZES)
     # Upgrade 0 is left in the bulk layout only. Upgrade 1 keeps the per-building files of two buildings.
     shutil.rmtree(release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=00")
     for path in sorted((release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=01").glob("*.parquet"))[2:]:

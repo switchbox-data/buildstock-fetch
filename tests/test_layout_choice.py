@@ -12,7 +12,7 @@ import polars as pl
 import pytest
 
 from buildstock_fetch import layout_choice
-from buildstock_fetch.bulk import PUMA_COLUMN, puma_by_bldg_id
+from buildstock_fetch.bulk import PUMA_COLUMN
 from buildstock_fetch.layout_choice import (
     FOOTER_FIRST_READ_BYTES,
     FOOTER_LATER_READ_BYTES,
@@ -34,6 +34,7 @@ from buildstock_fetch.layout_choice import (
     row_groups_to_read,
     split_by_puma,
 )
+from tests.test_bulk import puma_by_bldg_id
 
 RELEASE = "res_2024_amy2018_2"
 MIB = 1024 * 1024

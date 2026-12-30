@@ -345,7 +345,7 @@ wheels = [
 
 [[package]]
 name = "buildstock-fetch"
-version = "1.7.0"
+version = "1.7.1"
 source = { editable = "." }
 dependencies = [
     { name = "aioboto3" },
@@ -354,7 +354,6 @@ dependencies = [
     { name = "cloudpathlib" },
     { name = "httpx" },
     { name = "polars" },
-    { name = "prek" },
     { name = "psutil" },
     { name = "pyarrow" },
     { name = "questionary" },
@@ -383,6 +382,7 @@ dev = [
     { name = "mypy" },
     { name = "numpy" },
     { name = "pandas-stubs" },
+    { name = "prek" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-recording" },
@@ -413,6 +413,7 @@ lint = [
     { name = "deptry" },
     { name = "mypy" },
     { name = "pandas-stubs" },
+    { name = "prek" },
     { name = "ruff" },
     { name = "types-aiofiles" },
     { name = "types-boto3" },
@@ -449,7 +450,7 @@ requires-dist = [
     { name = "numpy", marker = "extra == 'dev-utils'", specifier = ">=1.26.4" },
     { name = "pandas-stubs", marker = "extra == 'lint'", specifier = ">=2.2.0" },
     { name = "polars", specifier = ">=0.20.0" },
-    { name = "prek", specifier = ">=0.3.2" },
+    { name = "prek", marker = "extra == 'lint'", specifier = ">=0.3.2" },
     { name = "psutil", specifier = ">=7.2.1" },
     { name = "pyarrow", specifier = ">=14.0.1" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.2.0" },

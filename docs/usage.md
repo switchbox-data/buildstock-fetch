@@ -418,7 +418,7 @@ The load curves that are missing are listed in `download_errors.csv` in the rele
 
 ```
 bldg_id,release,state,upgrade,file_type,kind,error,time,bsf_version
-135603,res_2024_amy2018_2,NY,0,load_curve_hourly,not_found,HTTPStatusError: Client error '404 Not Found' for url ...,2026-12-29T18:04:11+00:00,1.7.0
+135603,res_2024_amy2018_2,NY,0,load_curve_hourly,not_found,HTTPStatusError: Client error '404 Not Found' for url ...,2026-12-29T18:04:11+00:00,1.7.1
 318905,res_2024_amy2018_2,NY,0,load_curve_hourly,network,ReadTimeout: ,2026-12-29T18:11:52+00:00,1.6.7
 ```
 
@@ -540,34 +540,67 @@ A download still writes per-building files. For now, the bulk layout is made by 
 
 ### Converting a folder
 
-`bsf convert` takes the folder of one release, on disk or in S3, and writes the other layout next to what is there. The files it reads are left as they are.
+`bsf convert` takes two arguments: the data folder, on disk or in S3, and the name of a release folder inside it. It writes the other layout next to what that release folder holds. The files it reads are left as they are.
 
 ```bash
-# Per-building files to the bulk layout, for every load curve type, state and upgrade in the folder
-bsf convert ./data/res_2024_amy2018_2
+# Per-building files to the bulk layout, for every load curve type, state and upgrade of the release
+bsf convert ./data res_2024_amy2018_2
 
 # Only New York's hourly curves, recording which bsf version downloaded them
-bsf convert ./data/res_2024_amy2018_2 --file_type load_curve_hourly --states NY --bsf_version 1.6.7
+bsf convert ./data res_2024_amy2018_2 --file_type load_curve_hourly --states NY --bsf_version 1.6.7
 
 # The bulk layout back to per-building files, for the buildings listed in a file
-bsf convert ./data/res_2024_amy2018_2 --to per_building --bldg_ids_file my_buildings.csv
+bsf convert ./data res_2024_amy2018_2 --to per_building --bldg_ids_file my_buildings.csv
+
+# Whichever layout is missing: per-building files where only the bulk layout is stored, and the other way round
+bsf convert ./data res_2024_amy2018_2 --to both
 
 # A release folder in S3: read from the bucket and written back to it
-bsf convert s3://my-bucket/data/res_2024_amy2018_2 --states NY
+bsf convert s3://my-bucket/data res_2024_amy2018_2 --states NY
 ```
+
+The release folder can have any name. It doesn't have to be a release `bsf` downloads.
+
+Writing the bulk layout needs each building's PUMA, and reads it from the release's own metadata: `<release>/metadata/state=XX/upgrade=NN/*.parquet`, the layout `bsf` downloads. If a state to convert has no metadata there, the conversion stops before it writes anything. To read the PUMAs from somewhere else, pass `--metadata` with a path inside the data folder: a metadata folder in that layout, or one Parquet file with a `bldg_id` column and a PUMA column.
+
+```bash
+# A copy of a release that has no metadata of its own: take the PUMAs from the original's
+bsf convert ./data my_copy --metadata res_2024_amy2018_2/metadata
+```
+
+`--to` says which layout to write:
+
+| `--to` | Reads | Writes |
+|--------|-------|--------|
+| `bulk` (the default) | Per-building files | The bulk layout |
+| `per_building` | The bulk layout | Per-building files, one per building |
+| `both` | Whichever of the two is stored | The other one |
+
+`--to both` decides for each load curve type, state and upgrade on its own, so one run can write the bulk layout for one state and per-building files for another.
+
+Where both layouts are already stored, it checks that the two hold the same buildings: every building in the bulk files has a per-building file, and the other way round. If they do, it writes nothing. If they don't, it completes both, so that each holds every building of either:
+
+1. The buildings that only the bulk layout has get a per-building file, written from the bulk files.
+2. If some buildings have a per-building file only, the bulk folder is written again from the per-building files, which now hold every building. The new folder takes the place of the old one without `--replace`, because nothing is lost: it holds every building the old one did.
+
+The summary lists the folders it completed, with the number of buildings each layout was missing. Three things to know about this:
+
+- The check compares which buildings are there, not their rows. A building counts as having a per-building file when the folder holds a file with the name `bsf` gives it, `<bldg_id>-<upgrade>.parquet`.
+- When the bulk folder is written again, a building that was in both layouts gets the rows of its per-building file. It keeps the `bsf_version` the old bulk folder recorded for it; a building that is new to the bulk folder gets the one you pass as `--bsf_version`, or none.
+- Writing the bulk folder again needs the PUMA of every building, so the metadata has to list them all. If it doesn't, the conversion stops before it writes anything.
 
 | Option | Description |
 |--------|-------------|
-| `--to` | The layout to write: `bulk` (the default) or `per_building` |
+| `--to` | The layout to write: `bulk` (the default), `per_building` or `both` |
 | `--file_type`, `-f` | Load curve types to convert (space-separated). Default: all found |
 | `--states`, `-st` | States to convert (space-separated). Default: all found |
 | `--upgrade_id`, `-u` | Upgrade IDs to convert (space-separated). Default: all found |
-| `--release` | The `bsf` release the load curves came from, such as `res_2024_amy2018_2`. Needed when the folder is not named after it |
-| `--bsf_version` | With `--to bulk`: the `bsf` version that downloaded the files. The files don't record it, so the column stays empty unless you pass it |
+| `--metadata` | When writing the bulk layout: where each building's PUMA is read from, as a path inside the data folder. Default: the release's own `metadata` folder |
+| `--bsf_version` | When writing the bulk layout: the `bsf` version that downloaded the files. The files don't record it, so the column stays empty unless you pass it. Not with `--to per_building` |
 | `--bldg_ids_file`, `-b` | With `--to per_building`: only write these buildings. Same file formats as for a download |
-| `--rows_per_row_group` | With `--to bulk`: the most rows in a row group. Default 560,640 |
-| `--rows_per_file` | With `--to bulk`: the most rows in a file. Default 2,242,560 |
-| `--replace` | With `--to bulk`: delete what a target folder already holds, and write the converted data in its place. With `--to per_building`: overwrite the files of the buildings being converted |
+| `--rows_per_row_group` | When writing the bulk layout: the most rows in a row group. Default 560,640 |
+| `--rows_per_file` | When writing the bulk layout: the most rows in a file. Default 2,242,560 |
+| `--replace` | When writing the bulk layout: delete what a target folder already holds, and write the converted data in its place. When writing per-building files: overwrite the files of the buildings being converted |
 | `--workers` | Number of files to work on at the same time. Default 4 |
 
 The same conversion from Python:
@@ -576,17 +609,18 @@ The same conversion from Python:
 from buildstock_fetch.bulk import convert_load_curves
 
 conversion = convert_load_curves(
-    "./data/res_2024_amy2018_2",
+    "./data",
+    "res_2024_amy2018_2",
     to="bulk",
     file_types=["load_curve_hourly"],
     states=["NY"],
     bsf_version="1.6.7",
 )
 for folder in conversion.folders:
-    print(folder.target, folder.buildings, folder.files)
+    print(folder.layout, folder.target, folder.buildings, folder.files)
 ```
 
-For S3, pass the location as a string: `convert_load_curves("s3://my-bucket/data/res_2024_amy2018_2")`.
+For S3, pass the data folder as a string: `convert_load_curves("s3://my-bucket/data", "res_2024_amy2018_2")`.
 
 ### Converting in S3
 
@@ -595,7 +629,7 @@ Give `bsf convert` an `s3://` location and it reads the files from the bucket an
 - **Credentials and region** come from your usual AWS settings: the same environment variables, profile or instance role that the `aws` command uses. The conversion needs to list, read, write and delete objects under the release folder.
 - **Run it close to the bucket.** Every file is read over the network, and a state has thousands of per-building files. From a machine in the bucket's AWS region, such as an EC2 instance, that is fast and has no transfer cost. From a laptop, the whole state travels down and up again over your own connection.
 - **The last step is not instant in S3.** The converted files are first written under a temporary name in the same bucket (`.bsf-convert-...` inside the release folder) and then copied to their place, because S3 cannot rename a folder. That copy happens inside S3, without the data passing through your machine, and is short next to the conversion itself. If the process is killed during the copy, the target folder holds only some of the files: run the same command again with `--replace`. Up to that step, a conversion that fails leaves the bucket as it was. A process that is killed outright can also leave unfinished uploads behind, which don't show up as files; a bucket lifecycle rule for incomplete multipart uploads removes them.
-- **`--replace` with `--to bulk`** deletes the files of the old bulk folder before it copies the new ones in. In a bucket with versioning turned on, S3 keeps the old files as earlier versions.
+- **`--replace` when writing the bulk layout** deletes the files of the old bulk folder before it copies the new ones in. In a bucket with versioning turned on, S3 keeps the old files as earlier versions.
 - **A converted file can be at most 5 GB,** the most S3 copies in one step. Files at the default sizes are far below that (about 350 MB for hourly data). The conversion checks this before it changes the target.
 
 ### What to know before converting
@@ -603,13 +637,14 @@ Give `bsf convert` an `s3://` location and it reads the files from the bucket an
 - **Existing data is never overwritten by accident.** The conversion checks before it writes anything, and stops if it would overwrite data:
     - *To bulk:* it stops if the bulk folder already holds data. With `--replace`, the new folder takes the place of the old one.
     - *To per-building:* files are added next to the ones already there, so you can convert one list of buildings now and another later. It stops only if a building it would write already has a file. With `--replace`, those buildings' files are overwritten; other buildings' files are never touched.
+    - *To both:* a folder stored in one layout is written in the other as above. A folder stored in both layouts with different buildings is the one case where a bulk folder is written again without `--replace`: the new one holds every building the old one did, and those that only had a per-building file.
 - **A conversion that fails or is interrupted leaves the target as it was.** Everything is first written under a temporary name (`.bsf-convert-...` inside the release folder) and moved into place when it is complete. If the process is killed outright, that temporary folder can be left behind; it is safe to delete. For the one exception in S3, see [Converting in S3](#converting-in-s3).
 - **Space.** The source files stay, so the conversion needs room for a second copy of what it converts, on the disk or in the bucket that holds the release folder.
 - **Memory and time.** Each worker holds one row group in memory and needs about 1.5 GB at the default sizes. Converting Rhode Island's hourly curves on disk (1,911 buildings, 2.9 GB) on a 10-core laptop took 13 seconds and peaked at 6.6 GB with the default 4 workers, and 31 seconds and 2.1 GB with `--workers 1`.
-- **PUMAs come from the release's building list** that ships with `bsf`. A building that is not in that list for its state stops the conversion. If your folder has another name than the release, for example a copy you adjusted, pass `--release`.
+- **PUMAs come from the release's metadata,** or from the metadata you name with `--metadata`. A building's PUMA doesn't depend on the upgrade, so the metadata of any upgrade of its state will do. A state with no metadata stops the conversion before anything is written, and so does a building that the metadata of its state doesn't list. Writing per-building files needs none of this, because the PUMA is already in the bulk files.
 - **Going back to per-building files drops `in.puma` and `bsf_version`,** so the files have the same columns as the ones `bsf` downloads and can share a folder with them.
 - **All files of a folder must have the same columns.** If they don't, for example because they were downloaded with different `bsf` versions, the conversion stops and names the columns that differ.
-- **ComStock releases that list a building once per county** (`com_2024_amy2018_2` and the 2025 releases) are not covered, because such a building has more than one PUMA.
+- **ComStock releases that list a building once per county** (`com_2024_amy2018_2` and the 2025 releases) are not covered, because their metadata gives such a building more than one PUMA.
 
 ### Reading either layout
 
@@ -686,7 +721,7 @@ load_curve_hourly, NY, upgrade 0: reading the bulk layout. It has the lower esti
 Two things the choice relies on:
 
 - **The two folders hold the same buildings.** If a listed building that the building list puts in the state has no per-building file, the bulk layout is read. Every listed building that is stored in the layout that is read is returned; the building list is only used to find buildings faster.
-- **A bulk folder stores each building under the PUMA the building list gives it.** `bsf convert` does. For a folder written with other PUMAs by `write_bulk_load_curves`, the reader notices and filters by building ID alone, which skips far fewer row groups.
+- **A bulk folder stores each building under the PUMA the building list gives it.** `bsf convert` takes the PUMA from the release's metadata, which is where the building list got it, so the two agree for data downloaded from NREL. For a folder written with other PUMAs by `write_bulk_load_curves`, the reader notices and filters by building ID alone, which skips far fewer row groups.
 
 #### Settings
 
@@ -712,7 +747,7 @@ When only the bulk layout is stored, the reader still estimates what per-buildin
 ```
 load_curve_hourly, NY, upgrade 0: only the bulk layout is stored, and per-building files would be much faster for these 230 buildings. Bulk layout: about 51 s (115 files, 747 requests, 529 MB). Per-building files: about 12 s (230 files, 1,149 requests, 22 MB).
 To get per-building files for them, save their IDs in a file with one ID per line (here bldg_ids.txt), then either write them from the bulk layout:
-  bsf convert s3://my-bucket/data/res_2024_amy2018_2 --to per_building --file_type load_curve_hourly --states NY --upgrade_id 0 --bldg_ids_file bldg_ids.txt
+  bsf convert s3://my-bucket/data res_2024_amy2018_2 --to per_building --file_type load_curve_hourly --states NY --upgrade_id 0 --bldg_ids_file bldg_ids.txt
 or download them from NREL again to a folder on your disk, and copy them to the bucket:
   bsf --product resstock --release_year 2024 --weather_file amy2018 --release_version 2 --file_type load_curve_hourly --states NY --upgrade_id 0 --bldg_ids_file bldg_ids.txt --output_directory ./data
   aws s3 sync ./data/res_2024_amy2018_2/load_curve_hourly/state=NY/upgrade=00/ s3://my-bucket/data/res_2024_amy2018_2/load_curve_hourly/state=NY/upgrade=00/

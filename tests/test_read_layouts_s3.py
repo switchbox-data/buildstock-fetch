@@ -14,10 +14,10 @@ from urllib.parse import unquote
 import polars as pl
 import pytest
 
-from buildstock_fetch.bulk import convert_load_curves, puma_by_bldg_id
+from buildstock_fetch.bulk import convert_load_curves
 from buildstock_fetch.layout_choice import Estimate
 from buildstock_fetch.read import BuildStockRead, PerBuildingFilesFasterWarning
-from tests.test_bulk import RELEASE, STATE
+from tests.test_bulk import RELEASE, STATE, puma_by_bldg_id, write_metadata
 
 pytest.importorskip("moto.server", reason="the S3 tests need moto: install the 'test' extra")
 werkzeug_serving = pytest.importorskip("werkzeug.serving")
@@ -49,7 +49,8 @@ def local(tmp_path_factory: pytest.TempPathFactory, bldg_ids: list[int]) -> Path
             **{name: [rng.random() for _ in range(HOURS)] for name in VALUES},
             "bldg_id": pl.Series([bldg_id] * HOURS, dtype=pl.Int64),
         }).write_parquet(folder / f"{bldg_id}-0.parquet")
-    convert_load_curves(data_path / RELEASE, "bulk", rows_per_row_group=HOURS * 4, rows_per_file=HOURS * 12)
+    write_metadata(data_path / RELEASE, bldg_ids)
+    convert_load_curves(data_path, RELEASE, "bulk", rows_per_row_group=HOURS * 4, rows_per_file=HOURS * 12)
     return data_path
 
 
@@ -191,7 +192,8 @@ def test_warning_for_a_bucket_says_how_to_get_the_files_into_it(s3: Any, local: 
     message = str(caught[0].message)
     release_url = f"s3://bsf-read-test-bulk/data/{RELEASE}"
     assert (
-        f"  bsf convert {release_url} --to per_building --file_type load_curve_hourly --states {STATE} "
+        f"  bsf convert s3://bsf-read-test-bulk/data {RELEASE} --to per_building --file_type load_curve_hourly "
+        f"--states {STATE} "
         "--upgrade_id 0 --bldg_ids_file bldg_ids.txt\n"
     ) in message
     assert message.endswith(
