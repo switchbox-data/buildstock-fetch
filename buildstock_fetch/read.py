@@ -1082,13 +1082,13 @@ class BuildStockRead:
 
         Returns:
             One row for each state, upgrade and building stored, sorted by those three
-            columns. A building that is stored in neither layout has no row.
+            columns, with the columns `state`, `upgrade`, `bldg_id`, `per_building` and
+            `bulk`. A building that is stored in neither layout has no row.
 
-            - `state` and `upgrade`: as `read_parquets` adds them to load curves.
-            - `bldg_id`: the building.
-            - `per_building`: whether the building has a per-building file, by the name bsf
-              gives it (`<building ID>-<upgrade>.parquet`).
-            - `bulk`: whether the bulk layout has rows for the building.
+        `state` and `upgrade` are as `read_parquets` adds them to load curves. `per_building`
+        says whether the building has a per-building file, by the name bsf gives it
+        (`<building ID>-<upgrade>.parquet`). `bulk` says whether the bulk layout has rows
+        for the building.
 
         The per-building files are found by listing their folder, and the buildings of the
         bulk layout by reading its `bldg_id` column, which is a small part of the files.
