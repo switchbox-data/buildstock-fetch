@@ -1,6 +1,6 @@
 import logging
 import warnings
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -26,7 +26,7 @@ from buildstock_fetch.bulk import (
     _Store,
 )
 from buildstock_fetch.download_errors import ERROR_LOG_NAME, parse_error_log
-from buildstock_fetch.explore import DownloadedData, filter_downloads
+from buildstock_fetch.explore import DownloadedData, DownloadedDataInfo, filter_downloads
 from buildstock_fetch.layout_choice import (
     BULK_ONLY_COLUMNS,
     Connection,
@@ -213,6 +213,23 @@ class _Listed:
     """The row groups a read of the bulk layout would download."""
     files: dict[str, int]
     """The size of each listed building's per-building file, for the ones that exist."""
+
+
+def _metadata_filename(variant: Literal["standard", "sb"]) -> str:
+    """The name a metadata variant's file has in every state and upgrade folder."""
+    return "metadata-sb.parquet" if variant == "sb" else "metadata.parquet"
+
+
+def _bldg_ids_in_metadata(files: Iterable[DownloadedDataInfo]) -> list[int]:
+    """The buildings that some metadata files list, each building once.
+
+    A sample and a mixed upgrade scenario draw from this list with a random seed, so its
+    order decides which buildings they pick. Leave the order as Polars returns it. The files
+    are read in the order of their paths, so that the list is the same on every run.
+    """
+    paths = sorted(str(file.file_path) for file in files)
+    df = pl.scan_parquet(paths).select("bldg_id").collect()
+    return cast(list[int], df["bldg_id"].unique().to_list())
 
 
 def _as_one(frames: Sequence[pl.LazyFrame]) -> pl.LazyFrame | None:
@@ -913,7 +930,7 @@ class BuildStockRead:
             raise MetadataNotFoundError(self.release, self.states)
 
         # Select only the chosen metadata variant
-        metadata_filename = "metadata-sb.parquet" if self.metadata_variant == "sb" else "metadata.parquet"
+        metadata_filename = _metadata_filename(self.metadata_variant)
         metadata_files = DownloadedData(f for f in metadata_files if f.filename == metadata_filename)
         if not metadata_files:
             raise MetadataNotFoundError(self.release, self.states)
@@ -927,8 +944,7 @@ class BuildStockRead:
             min_upgrade = min(state_files, key=lambda f: int(f.upgrade)).upgrade
             files_to_read.extend([f for f in state_files if f.upgrade == min_upgrade])
 
-        df = pl.scan_parquet([str(f.file_path) for f in files_to_read]).select("bldg_id").collect()
-        all_building_ids = cast(list[int], df["bldg_id"].unique().to_list())
+        all_building_ids = _bldg_ids_in_metadata(files_to_read)
 
         if self.sample_n > len(all_building_ids):
             logging.getLogger(__name__).info(
@@ -1192,7 +1208,7 @@ class BuildStockRead:
 
         # For metadata files, filter to chosen variant
         if file_type == "metadata":
-            metadata_filename = "metadata-sb.parquet" if self.metadata_variant == "sb" else "metadata.parquet"
+            metadata_filename = _metadata_filename(self.metadata_variant)
             files = DownloadedData(f for f in files if f.filename == metadata_filename)
 
         file_paths = [str(file.file_path) for file in files]
