@@ -1,0 +1,2803 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="This library simplifies downloading building characteristics and load curve data from NREL's ResStock and ComStock projects.">
+      
+      
+        <meta name="author" content="Switchbox">
+      
+      
+        <link rel="canonical" href="https://switchbox-data.github.io/buildstock-fetch/usage/">
+      
+      
+        <link rel="prev" href="../modules/">
+      
+      
+        <link rel="next" href="../mixed_upgrades/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.7">
+    
+    
+      
+        <title>Usage - buildstock-fetch</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.ec1eaa64.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.ab4e12ef.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/_mkdocstrings.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="white" data-md-color-accent="deep-orange">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#buildstock-fetch" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="buildstock-fetch" class="md-header__button md-logo" aria-label="buildstock-fetch" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            buildstock-fetch
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Usage
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="white" data-md-color-accent="deep-orange"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="black" data-md-color-accent="deep-orange"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/switchbox-data/buildstock-fetch" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    switchbox-data/buildstock-fetch
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="buildstock-fetch" class="md-nav__button md-logo" aria-label="buildstock-fetch" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    buildstock-fetch
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/switchbox-data/buildstock-fetch" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    switchbox-data/buildstock-fetch
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../modules/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Modules
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Usage
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Usage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#table-of-contents" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Table of Contents
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#background" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Background
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#key-features" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Key Features
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#data-source" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Data source
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Data source">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#buildstock-releases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Buildstock Releases
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#available-datasets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Available datasets
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#installation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Installation
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Installation">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#prerequisites" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Prerequisites
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#install-from-source" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Install from Source
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#quick-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quick Start
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Quick Start">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#interactive-mode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Interactive Mode
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Interactive Mode">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#downloading-a-sample" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Downloading a sample
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#downloading-specific-buildings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Downloading specific buildings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#direct-command-line" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Direct Command Line
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#specifying-the-number-of-concurrent-downloads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Specifying the number of concurrent downloads
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#output-structure" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Output Structure
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#usage-examples" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Usage Examples
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Usage Examples">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#example-1-download-metadata-for-california" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 1: Download Metadata for California
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#example-2-download-sample-building-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 2: Download Sample Building Files
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#example-3-download-load-curves-for-analysis" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 3: Download Load Curves for Analysis
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#command-line-interface" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Command Line Interface
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Command Line Interface">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#interactive-mode_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Interactive Mode
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#command-line-options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Command Line Options
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#available-file-types" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Available File Types
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#python-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Python API
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Python API">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#options-of-fetch_bldg_data" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Options of fetch_bldg_data
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-fetch_bldg_data-returns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What fetch_bldg_data returns
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#in-a-notebook" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        In a notebook
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#when-downloads-fail" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When downloads fail
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="When downloads fail">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#three-kinds-of-failure" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Three kinds of failure
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-error-log" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The error log
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-exit-code" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The exit code
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#running-a-download-again" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Running a download again
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#missing-buildings-are-not-filled-in" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Missing buildings are not filled in
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#missing-buildings-when-reading" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Missing buildings when reading
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reading-downloaded-data" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading downloaded data
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#bulk-layout-for-load-curves" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bulk layout for load curves
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Bulk layout for load curves">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#converting-a-folder" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Converting a folder
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#converting-in-s3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Converting in S3
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-to-know-before-converting" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What to know before converting
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#reading-either-layout" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading either layout
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Reading either layout">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#how-the-reader-chooses-a-layout" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How the reader chooses a layout
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#settings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Settings
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#when-per-building-files-are-missing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When per-building files are missing
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#when-the-layouts-hold-different-buildings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When the layouts hold different buildings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#which-upgrades-are-stored" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which upgrades are stored
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#which-buildings-are-stored" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which buildings are stored
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mixed_upgrades/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Mixed Upgrade Scenarios
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#table-of-contents" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Table of Contents
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#background" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Background
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#key-features" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Key Features
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#data-source" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Data source
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Data source">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#buildstock-releases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Buildstock Releases
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#available-datasets" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Available datasets
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#installation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Installation
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Installation">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#prerequisites" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Prerequisites
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#install-from-source" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Install from Source
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#quick-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quick Start
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Quick Start">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#interactive-mode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Interactive Mode
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Interactive Mode">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#downloading-a-sample" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Downloading a sample
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#downloading-specific-buildings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Downloading specific buildings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#direct-command-line" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Direct Command Line
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#specifying-the-number-of-concurrent-downloads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Specifying the number of concurrent downloads
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#output-structure" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Output Structure
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#usage-examples" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Usage Examples
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Usage Examples">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#example-1-download-metadata-for-california" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 1: Download Metadata for California
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#example-2-download-sample-building-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 2: Download Sample Building Files
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#example-3-download-load-curves-for-analysis" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example 3: Download Load Curves for Analysis
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#command-line-interface" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Command Line Interface
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Command Line Interface">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#interactive-mode_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Interactive Mode
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#command-line-options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Command Line Options
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#available-file-types" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Available File Types
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#python-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Python API
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Python API">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#options-of-fetch_bldg_data" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Options of fetch_bldg_data
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-fetch_bldg_data-returns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What fetch_bldg_data returns
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#in-a-notebook" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        In a notebook
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#when-downloads-fail" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When downloads fail
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="When downloads fail">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#three-kinds-of-failure" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Three kinds of failure
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-error-log" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The error log
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-exit-code" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The exit code
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#running-a-download-again" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Running a download again
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#missing-buildings-are-not-filled-in" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Missing buildings are not filled in
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#missing-buildings-when-reading" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Missing buildings when reading
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reading-downloaded-data" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading downloaded data
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#bulk-layout-for-load-curves" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bulk layout for load curves
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Bulk layout for load curves">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#converting-a-folder" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Converting a folder
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#converting-in-s3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Converting in S3
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-to-know-before-converting" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What to know before converting
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#reading-either-layout" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading either layout
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Reading either layout">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#how-the-reader-chooses-a-layout" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How the reader chooses a layout
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#settings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Settings
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#when-per-building-files-are-missing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When per-building files are missing
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#when-the-layouts-hold-different-buildings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When the layouts hold different buildings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#which-upgrades-are-stored" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which upgrades are stored
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#which-buildings-are-stored" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which buildings are stored
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="buildstock-fetch">BuildStock Fetch<a class="headerlink" href="#buildstock-fetch" title="Permanent link">&para;</a></h1>
+<p>A Python CLI tool for downloading building energy simulation data from the National Renewable Energy Laboratory (NREL) ResStock and ComStock projects.</p>
+<h2 id="table-of-contents">Table of Contents<a class="headerlink" href="#table-of-contents" title="Permanent link">&para;</a></h2>
+<ul>
+<li><a href="#background">Background</a></li>
+<li><a href="#key-features">Key Features</a></li>
+<li><a href="#data-source">Data source</a></li>
+<li><a href="#available-datasets">Available datasets</a></li>
+<li><a href="#installation">Installation</a></li>
+<li><a href="#quick-start">Quick Start</a></li>
+<li><a href="#usage-examples">Usage Examples</a></li>
+<li><a href="#command-line-interface">Command Line Interface</a></li>
+<li><a href="#when-downloads-fail">When downloads fail</a></li>
+<li><a href="#reading-downloaded-data">Reading downloaded data</a></li>
+<li><a href="#bulk-layout-for-load-curves">Bulk layout for load curves</a></li>
+</ul>
+<h2 id="background">Background<a class="headerlink" href="#background" title="Permanent link">&para;</a></h2>
+<p>NREL's ResStock and ComStock projects, collectively known as BuildStock, offer a statistically representative snapshot of buildings across the United States. These realistic-but-not-real buildings are then loaded into building energy modeling (BEM) software EnergyPlus, in order to estimate their weather-dependent energy consumption and water use by simulating heating, cooling, lighting, ventilation, and other energy flows.</p>
+<p>The simulations output <a href="https://www.nrel.gov/buildings/end-use-load-profiles">end-use load profiles</a>, which NREL releases as open data. But it's also possible to do your own Buildstock simulations using the same building and weather file that NREL uses.</p>
+<p><strong>BuildStock Fetch</strong> is a python library that makes it easy to download NREL's <a href="https://www.nrel.gov/buildings/end-use-load-profiles">end-use load profiles</a>, as well as the <a href="https://hpxml-guide.readthedocs.io/en/latest/">hpxml</a>, weather, and other input files needed to run your simulations using <a href="https://ochre-nrel.readthedocs.io/en/latest/Introduction.html">OCHRE</a> a lightweight BEM library also developed by NREL.</p>
+<h2 id="key-features">Key Features<a class="headerlink" href="#key-features" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Comprehensive Data Access</strong>: Download physical building characteristics, load and occupancy schedules, simulated load curves, and weather files.</li>
+<li><strong>Flexible Selection</strong>: Choose specific states, upgrade scenarios, and building types.</li>
+<li><strong>Organized Output</strong>: Structured file organization by release version, state, and building type.</li>
+<li><strong>One Way to Read It Back</strong>: <code>BuildStockRead</code> reads the downloaded metadata and load curves, from disk or S3, without you needing to know how the files are laid out.</li>
+</ul>
+<h2 id="data-source">Data source<a class="headerlink" href="#data-source" title="Permanent link">&para;</a></h2>
+<p>BuildStock Fetch (<code>bsf</code>) makes it easier to download the files available on <a href="https://data.openei.org/s3_viewer?bucket=oedi-data-lake&amp;prefix=nrel-pds-building-stock%2Fend-use-load-profiles-for-us-building-stock%2F">NREL's public aws s3 buckets</a>.</p>
+<p>Besides weather files, all the data that <code>bsf</code> allows you to download is on <strong>building units</strong>, either residential dwellings or commercial establishments.</p>
+<h3 id="buildstock-releases">Buildstock Releases<a class="headerlink" href="#buildstock-releases" title="Permanent link">&para;</a></h3>
+<p>These units are grouped into <strong>Buildstock releases</strong>, which are defined by:</p>
+<ul>
+<li>
+<p><strong>Product</strong>: either ResStock (for residential buildings) or ComStock (for commercial buildings).</p>
+</li>
+<li>
+<p><strong>Release Year</strong>: The year of release. NREL's first release was in 2021, and each subsequent year has seen its own set of new releases.</p>
+</li>
+<li>
+<p><strong>Weather File</strong>: Building energy simulations require weather files, which represent temperature, moisture, solar radiation, and other environmental condition. NREL has usef three different weather files for ComStock and ResStock: <code>tmy3</code>, <code>amy2012</code>, and <code>amy2018</code>.</p>
+</li>
+<li><code>tmy3</code> stands for Typical Meteorological Year 3. This is a synthetic weather dataset that represent a "typical" annual weather conditions and were built using historical weather data from 1991-2005.</li>
+<li><code>amy2012</code> stands for Actual Meteorological Year 2012, and represents actual weather data from 2012.</li>
+<li>
+<p><code>amy2018</code> stands for Actual Meteorological Year 2018, and represents actual weather data from 2018.</p>
+</li>
+<li>
+<p><strong>Release Version</strong>: Most releases have only one version, which is version 1. NREL will occasionally correct or update a release, these releases will have versions 1.1 or 2.</p>
+</li>
+<li>
+<p><strong>Upgrades</strong>: that main value of ResStock and ComStock is the ability to run "what if?" scenarios, where building shells and equipment are altered in order to compare the resulting simulated load curve to the current baseline building stock. Each release has its own distinct list of numbered upgrade scenarios, representing various building envelope and equipment upgrades, including weatherization packages, efficient electrical appliances, and so on.</p>
+</li>
+</ul>
+<h2 id="available-datasets">Available datasets<a class="headerlink" href="#available-datasets" title="Permanent link">&para;</a></h2>
+<p><code>bsf</code> makes it easier to download three kinds of files:</p>
+<ul>
+<li>
+<p><strong>Building Unit Metadata</strong>: The metadata table offers information each building unit for each upgrade within each release. This information includes the building unit's <code>bldg_id</code>, overall physical characteristics (square footage, number of rooms, etc.), the building envelope, all energy consuming devices, air infilation levels, approximate physical location, income range, and so on. These building units are synthetic, drawn from a stastistical distribution of the US building stock assembled from dozens of surveys and other datasets.</p>
+</li>
+<li>
+<p><strong>End Use Load Profiles</strong>: NREL maps these synthetic buildings to geometric models in EnergyPlus, and runs physics simulations with particular weather files in order to generate energy consumption load curves for every appliances in every building unit in a given release. NREL then publishes these simulation outputs under the <a href="https://www.nrel.gov/buildings/end-use-load-profiles">End Use Load Profiles</a> data product. These datasets provide detailed simulation input parameters and load outputs, such as fuel consumption by usage type (e.g. space heating/cooling, water heating, lights, etc.), and building conditions (e.g. indoor temperature and humidity, hot water temperature, etc.). NREL publishes these profiles at 15-min time granularity for each building unit in a particular release, as well as yearly aggregates. Load are often needed at the hourly or monthly level for anaysis, so <code>bsf</code> plans to offer these pre-aggregated datasets in the future to save you time.</p>
+</li>
+<li>
+<p><strong>Building Simulation Input Data</strong>: NREL also makes available the input files they use to run these simulations, which are the building metadata in <a href="https://hpxml.nrel.gov/">HPXML format</a>, equipment and occupancy schedule files, and weather files. You can use these input files to run your own simulations of Buildstock building units, either in EnergyPlus (via <a href="https://buildstockbatch.readthedocs.io/en/stable/">buildstock-batch</a>) or in <a href="https://www.nrel.gov/grid/ochre">OCHRE</a>, a new building energy simulation tool developed by NREL. OCHRE is meant to be lighter-weight alternative to other numerical simulation softwares such as EnergyPlus or TRNSYS. OCHRE requires as input a building HPXML file that provides information on the building envelope and HVAC and water heating equipment, the schedule files that provide load profiles for non-controllable appliance use such as lights or dishwasher and occupancy levels, and weather files. Each building HPXML file has a corresponding weather station ID based on its location, and <code>bsf</code> can fetch this for you too.</p>
+</li>
+</ul>
+<h2 id="installation">Installation<a class="headerlink" href="#installation" title="Permanent link">&para;</a></h2>
+<h3 id="prerequisites">Prerequisites<a class="headerlink" href="#prerequisites" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Python 3.9 or higher</li>
+<li><code>pip</code> or <code>uv</code> package manager</li>
+</ul>
+<h3 id="install-from-source">Install from Source<a class="headerlink" href="#install-from-source" title="Permanent link">&para;</a></h3>
+<p>BuildStock Fetch is not yet available as a published library on PyPI. In the meantime, the library can be installed directly from the GitHub repository using:</p>
+<pre><code class="language-bash">pip3 install git+https://github.com/switchbox-data/buildstock-fetch.git@main
+</code></pre>
+<h2 id="quick-start">Quick Start<a class="headerlink" href="#quick-start" title="Permanent link">&para;</a></h2>
+<p>To download data with BuildStock Fetch, you must specify the following variables: product type, release year, weather file type, release version, upgrade scenarios, state, types of files to download, and output directory. Once these inputs have been specified, BuildStock Fetch will first resolved the individual <code>bldg_ids</code> correspond to this  selection, and then download the requested files pertaining to each building unit to the specified output directory.</p>
+<h3 id="interactive-mode">Interactive Mode<a class="headerlink" href="#interactive-mode" title="Permanent link">&para;</a></h3>
+<p>The easiest way to get started is using the interactive CLI:</p>
+<pre><code class="language-bash">bsf
+</code></pre>
+<p>This will guide you through:</p>
+<ol>
+<li>Selecting product type (ResStock/ComStock)</li>
+<li>Choosing release year</li>
+<li>Choosing the weather file type</li>
+<li>Choosing the release version</li>
+<li>Selecting the upgrade scenarios (you can choose multiple)</li>
+<li>Selecting the state (you can choose multiple)</li>
+<li>Selecting the file types to download (you can choose multiple)</li>
+<li>Specifying the output directory for the downloaded files.</li>
+</ol>
+<p>The interactive CLI mode only shows valid release options and file types, based on what's currently available on NREL's s3 bucket.</p>
+<h4 id="downloading-a-sample">Downloading a sample<a class="headerlink" href="#downloading-a-sample" title="Permanent link">&para;</a></h4>
+<p>Once all the inputs have been collected, BuildStock Fetch will ask whether to download all files for the release, or just a sample. Each release has around 10,000 to 30,000 building units associated with it. If the user wishes to download just a small sample, they can specify the number of files to download for each state-upgrade version pair.</p>
+<p>You can also specify the sample size via <code>--sample</code> command-line argument. Use <code>0</code> to download all files.</p>
+<h4 id="downloading-specific-buildings">Downloading specific buildings<a class="headerlink" href="#downloading-specific-buildings" title="Permanent link">&para;</a></h4>
+<p>If you already know which buildings you want, pass them with <code>--bldg_ids_file</code>, and BuildStock Fetch will skip every other building in the selected states and upgrades. The file can be:</p>
+<ul>
+<li>a CSV or Parquet file with a <code>bldg_id</code> column (other columns are ignored), or</li>
+<li>a text file with one building ID per line (blank lines and lines starting with <code>#</code> are skipped).</li>
+</ul>
+<pre><code class="language-bash">bsf \
+  --product resstock \
+  --release_year 2025 \
+  --weather_file amy2018 \
+  --release_version 1 \
+  --states &quot;CA&quot; \
+  --file_type &quot;load_curve_15min&quot; \
+  --upgrade_id &quot;19&quot; \
+  --output_directory ./data \
+  --bldg_ids_file my_buildings.csv \
+  --sample 0
+</code></pre>
+<p>BuildStock Fetch warns you about any IDs it can't find in the selected release, states, and upgrades. <code>--sample</code> is applied after the filter, so <code>--sample 0</code> downloads every listed building, and <code>--sample 10</code> downloads up to 10 of them per state-upgrade pair. Without <code>--sample</code>, you'll be asked whether to download all of the matching buildings or a sample.</p>
+<h3 id="direct-command-line">Direct Command Line<a class="headerlink" href="#direct-command-line" title="Permanent link">&para;</a></h3>
+<p>You can also use specify the buildstock release, file types, and geography in one go, using direct command line arguments:</p>
+<pre><code class="language-bash">bsf \
+  --product resstock \
+  --release_year 2022 \
+  --weather_file tmy3 \
+  --release_version 1 \
+  --states &quot;CA NY&quot; \
+  --file_type &quot;metadata load_curve_15min&quot; \
+  --upgrade_id &quot;0 1&quot; \
+  --output_directory ./data \
+  --sample 0
+</code></pre>
+<p><code>bsf</code> will warn you if you've specified an invalid buildstock release, state, file type, upgrade, or output directory.</p>
+<p>You can provide only some of the arguments, in which case the app will launch in interactive mode, and ask for parameters you did not provide yet.</p>
+<h3 id="specifying-the-number-of-concurrent-downloads">Specifying the number of concurrent downloads<a class="headerlink" href="#specifying-the-number-of-concurrent-downloads" title="Permanent link">&para;</a></h3>
+<p>By default, <code>bsf</code> will limit the number of concurrent downloads to 15. You may increase or decrease that number by providing <code>--tasks &lt;number&gt;</code> command-line argument (i.e. <code>--tasks: 5</code> will limit concurrent downloads to 5 files at a time)</p>
+<h3 id="output-structure">Output Structure<a class="headerlink" href="#output-structure" title="Permanent link">&para;</a></h3>
+<p>The <code>--output_directory</code> option specifies the top directory where the files will be downloaded. From there, the files will be organized as:</p>
+<pre><code>output_directory/
+└── release_name/
+    └── file_type/
+        └── state/
+            └── bldgid1_file
+            └── bldgid2_file
+            └── ...
+</code></pre>
+<p>To read the metadata and load curves back, use <code>BuildStockRead</code> rather than these paths: see <a href="#reading-downloaded-data">Reading downloaded data</a>.</p>
+<p>A release folder can also hold <code>download_errors.csv</code>, the list of load curves that could not be downloaded: see <a href="#when-downloads-fail">When downloads fail</a>.</p>
+<h2 id="usage-examples">Usage Examples<a class="headerlink" href="#usage-examples" title="Permanent link">&para;</a></h2>
+<h3 id="example-1-download-metadata-for-california">Example 1: Download Metadata for California<a class="headerlink" href="#example-1-download-metadata-for-california" title="Permanent link">&para;</a></h3>
+<pre><code class="language-bash">bsf \
+  --product resstock \
+  --release_year 2022 \
+  --weather_file tmy3 \
+  --release_version 1 \
+  --states CA \
+  --file_type metadata \
+  --upgrade_id 0 \
+  --output_directory ./california_data
+</code></pre>
+<h3 id="example-2-download-sample-building-files">Example 2: Download Sample Building Files<a class="headerlink" href="#example-2-download-sample-building-files" title="Permanent link">&para;</a></h3>
+<pre><code class="language-bash">bsf \
+  --product comstock \
+  --release_year 2024 \
+  --weather_file amy2018 \
+  --release_version 1 \
+  --states &quot;CA TX NY&quot; \
+  --file_type &quot;hpxml schedule&quot; \
+  --upgrade_id &quot;0 1 2&quot; \
+  --output_directory ./sample_buildings
+</code></pre>
+<p><strong>Output Structure:</strong></p>
+<pre><code>sample_buildings/
+└── com_2024_amy2018_1/
+    ├── hpxml/
+    │   ├── CA/
+    │   │   ├── bldg_id1_up_0.xml
+    │   │   ├── bldg_id1_up_1.xml
+    │   │   ├── bldg_id1_up_2.xml
+    │   │   ├── bldg_id2_up_0.xml
+    │   │   ├── ...
+    │   ├── TX/
+    │   │   ├── bldg_id1_up_0.xml
+    │   │   ├── bldg_id1_up_1.xml
+    │   │   ├── ...
+    │   └── NY/
+    │   │   ├── bldg_id1_up_0.xml
+    │   │   ├── bldg_id1_up_1.xml
+    │   │   ├── ...
+    └── schedule/
+        ├── CA/
+        │   ├── bldg_id1_up_0_schedule.csv
+        │   ├── bldg_id1_up_1_schedule.csv
+        │   ├── bldg_id1_up_2_schedule.csv
+        │   ├── bldg_id2_up_0_schedule.csv
+        │   ├── ...
+        ├── ...
+</code></pre>
+<h3 id="example-3-download-load-curves-for-analysis">Example 3: Download Load Curves for Analysis<a class="headerlink" href="#example-3-download-load-curves-for-analysis" title="Permanent link">&para;</a></h3>
+<pre><code class="language-bash">bsf \
+  --product resstock \
+  --release_year 2022 \
+  --weather_file tmy3 \
+  --release_version 1 \
+  --states &quot;CA MA NY&quot; \
+  --file_type &quot;load_curve_15min&quot; \
+  --upgrade_id &quot;0 1&quot; \
+  --output_directory ./load_analysis
+</code></pre>
+<h2 id="command-line-interface">Command Line Interface<a class="headerlink" href="#command-line-interface" title="Permanent link">&para;</a></h2>
+<h3 id="interactive-mode_1">Interactive Mode<a class="headerlink" href="#interactive-mode_1" title="Permanent link">&para;</a></h3>
+<p>When run without arguments, BuildStock Fetch launches an interactive interface:</p>
+<pre><code>BuildStock Fetch Interactive CLI
+Welcome to the BuildStock Fetch CLI!
+This tool allows you to fetch data from the NREL BuildStock API.
+Please select the release information and file type you would like to fetch:
+
+Select product type: [resstock, comstock]
+Select release year: [2021, 2022, 2023, 2024, ...]
+Select weather file: [tmy3, amy2012, amy2018]
+Select release version: [1, 1.1, 2]
+Select upgrade ids: [0, 1, 2, 3, 4, 5, 6, 7, ...]
+Select states: [AL, AZ, AR, CA, ...]
+Select file type: [hpxml, schedule, metadata, load_curve_15min, ...]
+Select output directory: ./data
+</code></pre>
+<h3 id="command-line-options">Command Line Options<a class="headerlink" href="#command-line-options" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Short</th>
+<th>Description</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>--product</code></td>
+<td><code>-p</code></td>
+<td>Product type (resstock/comstock)</td>
+<td><code>--product resstock</code></td>
+</tr>
+<tr>
+<td><code>--release_year</code></td>
+<td><code>-y</code></td>
+<td>Release year</td>
+<td><code>--release_year 2022</code></td>
+</tr>
+<tr>
+<td><code>--weather_file</code></td>
+<td><code>-w</code></td>
+<td>Weather file type</td>
+<td><code>--weather_file tmy3</code></td>
+</tr>
+<tr>
+<td><code>--release_version</code></td>
+<td><code>-r</code></td>
+<td>Release version</td>
+<td><code>--release_version 1</code></td>
+</tr>
+<tr>
+<td><code>--states</code></td>
+<td><code>-st</code></td>
+<td>States (space-separated)</td>
+<td><code>--states "CA NY TX"</code></td>
+</tr>
+<tr>
+<td><code>--file_type</code></td>
+<td><code>-f</code></td>
+<td>File types (space-separated)</td>
+<td><code>--file_type "metadata hpxml"</code></td>
+</tr>
+<tr>
+<td><code>--upgrade_id</code></td>
+<td><code>-u</code></td>
+<td>Upgrade IDs (space-separated)</td>
+<td><code>--upgrade_id "0 1 2"</code></td>
+</tr>
+<tr>
+<td><code>--output_directory</code></td>
+<td><code>-o</code></td>
+<td>Output directory</td>
+<td><code>--output_directory ./data</code></td>
+</tr>
+<tr>
+<td><code>--sample</code></td>
+<td><code>-sm</code></td>
+<td>Number of buildings to download for each state and upgrade. <code>0</code> downloads all of them. Without it, <code>bsf</code> asks</td>
+<td><code>--sample 10</code></td>
+</tr>
+<tr>
+<td><code>--bldg_ids_file</code></td>
+<td><code>-b</code></td>
+<td>Only download the building IDs in this file (CSV, Parquet or text)</td>
+<td><code>--bldg_ids_file my_buildings.csv</code></td>
+</tr>
+<tr>
+<td><code>--tasks</code></td>
+<td><code>-t</code></td>
+<td>Number of files to download at the same time, 1 to 100. Default 15</td>
+<td><code>--tasks 5</code></td>
+</tr>
+<tr>
+<td><code>--connections</code></td>
+<td></td>
+<td>Number of HTTP connections to keep open. Default: same as <code>--tasks</code></td>
+<td><code>--connections 10</code></td>
+</tr>
+<tr>
+<td><code>--processing_tasks</code></td>
+<td></td>
+<td>Number of downloaded files to process at the same time. Default: number of CPUs</td>
+<td><code>--processing_tasks 4</code></td>
+</tr>
+<tr>
+<td><code>--redownload</code></td>
+<td></td>
+<td>Download every load curve again. Without it, load curves that are already in the output directory are left alone: see <a href="#running-a-download-again">Running a download again</a></td>
+<td><code>--redownload</code></td>
+</tr>
+<tr>
+<td><code>--loglevel</code></td>
+<td></td>
+<td>How much to log: <code>critical</code>, <code>error</code>, <code>warning</code>, <code>info</code> or <code>debug</code>. Default <code>error</code></td>
+<td><code>--loglevel warning</code></td>
+</tr>
+<tr>
+<td><code>--logmem</code></td>
+<td></td>
+<td>Log memory use every 10 seconds</td>
+<td><code>--logmem</code></td>
+</tr>
+<tr>
+<td><code>--version</code></td>
+<td></td>
+<td>Print the version and exit</td>
+<td><code>--version</code></td>
+</tr>
+</tbody>
+</table>
+<p>You can also run</p>
+<pre><code class="language-bash">bsf --help
+</code></pre>
+<p>to see these options</p>
+<h3 id="available-file-types">Available File Types<a class="headerlink" href="#available-file-types" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong><code>hpxml</code></strong>: Building energy model files in HPXML format</li>
+<li><strong><code>schedule</code></strong>: Occupancy and equipment schedules</li>
+<li><strong><code>metadata</code></strong>: Building characteristics and metadata</li>
+<li><strong><code>load_curve_15min</code></strong>: 15-minute resolution load profiles</li>
+<li><strong><code>load_curve_hourly</code></strong>: Hourly resolution load profiles</li>
+<li><strong><code>load_curve_daily</code></strong>: Daily resolution load profiles</li>
+<li><strong><code>load_curve_monthly</code></strong>: Monthly resolution load profiles</li>
+<li><strong><code>load_curve_annual</code></strong>: Annual resolution load profiles</li>
+</ul>
+<h3 id="python-api">Python API<a class="headerlink" href="#python-api" title="Permanent link">&para;</a></h3>
+<p>You can also download from Python. <code>fetch_bldg_data</code> is the function the <code>bsf</code> command itself calls, so both give the same files for the same request.</p>
+<pre><code class="language-python">from buildstock_fetch.main import fetch_bldg_ids, fetch_bldg_data
+from pathlib import Path
+
+# Get building IDs for a specific state
+bldg_ids = fetch_bldg_ids(
+    product=&quot;resstock&quot;,
+    release_year=&quot;2022&quot;,
+    weather_file=&quot;tmy3&quot;,
+    release_version=&quot;1&quot;,
+    state=&quot;CA&quot;,
+    upgrade_id=&quot;0&quot;
+)
+
+# Download data for the first 10 buildings
+downloaded_paths, failed_downloads = fetch_bldg_data(
+    bldg_ids=bldg_ids[:10],
+    file_type=(&quot;metadata&quot;, &quot;load_curve_15min&quot;),
+    output_dir=Path(&quot;./data&quot;)
+)
+</code></pre>
+<h4 id="options-of-fetch_bldg_data">Options of <code>fetch_bldg_data</code><a class="headerlink" href="#options-of-fetch_bldg_data" title="Permanent link">&para;</a></h4>
+<table>
+<thead>
+<tr>
+<th>Argument</th>
+<th>Default</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>bldg_ids</code></td>
+<td>required</td>
+<td>The buildings to download: what <code>fetch_bldg_ids</code> returns. They can span several states, upgrades and releases.</td>
+</tr>
+<tr>
+<td><code>file_type</code></td>
+<td>required</td>
+<td>The file types to download for each building, such as <code>("metadata", "load_curve_hourly")</code>. See <a href="#available-file-types">Available File Types</a>; <code>weather</code> and <code>trip_schedules</code> are accepted too.</td>
+</tr>
+<tr>
+<td><code>output_dir</code></td>
+<td>required</td>
+<td>Folder to write to. Files go under <code>&lt;release&gt;/&lt;file type&gt;/state=&lt;state&gt;/upgrade=&lt;upgrade&gt;/</code>; trip schedules have no <code>upgrade</code> folder.</td>
+</tr>
+<tr>
+<td><code>max_tasks</code></td>
+<td><code>15</code></td>
+<td>Number of files to download at the same time. Same as <code>--tasks</code>.</td>
+</tr>
+<tr>
+<td><code>max_workers</code></td>
+<td>none</td>
+<td>The older name for <code>max_tasks</code>. Pass one or the other.</td>
+</tr>
+<tr>
+<td><code>max_connections</code></td>
+<td>same as <code>max_tasks</code></td>
+<td>Number of HTTP connections to keep open. Same as <code>--connections</code>.</td>
+</tr>
+<tr>
+<td><code>max_processing_tasks</code></td>
+<td>number of CPUs</td>
+<td>Number of downloaded files to process at the same time. Same as <code>--processing_tasks</code>.</td>
+</tr>
+<tr>
+<td><code>redownload</code></td>
+<td><code>False</code></td>
+<td>Download every load curve again. Same as <code>--redownload</code>: see <a href="#running-a-download-again">Running a download again</a>.</td>
+</tr>
+<tr>
+<td><code>weather_states</code></td>
+<td>none</td>
+<td>No longer needed, and ignored. Weather files are downloaded for every state the release has them for.</td>
+</tr>
+</tbody>
+</table>
+<p><code>max_tasks</code>, <code>max_connections</code>, <code>max_processing_tasks</code> and <code>redownload</code> must be passed by name.</p>
+<h4 id="what-fetch_bldg_data-returns">What <code>fetch_bldg_data</code> returns<a class="headerlink" href="#what-fetch_bldg_data-returns" title="Permanent link">&para;</a></h4>
+<p>Two lists:</p>
+<ol>
+<li>The path of every file written.</li>
+<li>The path of every file that was attempted and could not be written. The reason for each is logged. A failed download does not raise an error, so check this list.</li>
+</ol>
+<p>Weather files and trip schedules exist for a few states only. Where a release does not have them for a state, nothing is attempted: a warning is logged, and the file is in neither list.</p>
+<p>The two lists come as a <code>FetchResult</code>, which unpacks as above (<code>paths, failed = fetch_bldg_data(...)</code>) and has more detail as attributes:</p>
+<table>
+<thead>
+<tr>
+<th>Attribute</th>
+<th>What it holds</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>failures</code></td>
+<td>One entry per file in the second list: its <code>path</code>, its <code>file_type</code>, the <code>reason</code> and, for load curves, the <code>building</code> and the <code>kind</code> (<code>"not_found"</code>, <code>"network"</code> or <code>"processing"</code>: see <a href="#three-kinds-of-failure">Three kinds of failure</a>).</td>
+</tr>
+<tr>
+<td><code>not_found_failures</code></td>
+<td>The load curves NREL does not have. No download can get them.</td>
+</tr>
+<tr>
+<td><code>network_failures</code></td>
+<td>The load curves whose download failed. Running the same request again may get them.</td>
+</tr>
+<tr>
+<td><code>processing_failures</code></td>
+<td>The load curves that were downloaded but could not be built. Running the same request again gives the same error.</td>
+</tr>
+<tr>
+<td><code>ok</code></td>
+<td><code>True</code> when nothing is missing except files NREL does not have.</td>
+</tr>
+<tr>
+<td><code>already_there</code></td>
+<td>The load curves that were not downloaded because a complete copy was already there.</td>
+</tr>
+<tr>
+<td><code>error_logs</code></td>
+<td>The path of each <a href="#the-error-log">error log</a> that has rows.</td>
+</tr>
+</tbody>
+</table>
+<p>A request that cannot be right raises a <code>ValueError</code> before anything is downloaded: an unknown file type, a file type the release does not offer, or a building that is not in its release and state.</p>
+<p>The <code>bsf</code> command prints the same lists as counts. Its exit code is described under <a href="#the-exit-code">The exit code</a>.</p>
+<h4 id="in-a-notebook">In a notebook<a class="headerlink" href="#in-a-notebook" title="Permanent link">&para;</a></h4>
+<p><code>fetch_bldg_data</code> works in a Jupyter notebook as it does in a script. Interrupting the cell stops the download.</p>
+<h2 id="when-downloads-fail">When downloads fail<a class="headerlink" href="#when-downloads-fail" title="Permanent link">&para;</a></h2>
+<p>A download of a whole state asks NREL for tens of thousands of files, and some of those requests fail. <code>bsf</code> writes every file it can, tells you which ones it couldn't, and downloads only those when you run the same request again.</p>
+<p>This section is about load curves (<code>load_curve_15min</code>, <code>load_curve_hourly</code>, <code>load_curve_daily</code> and <code>load_curve_monthly</code>), which are downloaded one building at a time. The other file types are downloaded as before: a failure is retried, listed in the summary, and ends <code>bsf</code> with exit code 1.</p>
+<h3 id="three-kinds-of-failure">Three kinds of failure<a class="headerlink" href="#three-kinds-of-failure" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Kind</th>
+<th>What happened</th>
+<th>What <code>bsf</code> does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>not_found</code></td>
+<td>NREL does not have the building's file. Its server answers 404.</td>
+<td>Asks once and moves on. Asking again cannot help.</td>
+</tr>
+<tr>
+<td><code>network</code></td>
+<td>The download failed: a dropped connection, a timeout, a server error, or a file that arrives damaged.</td>
+<td>Tries the building up to 9 times, waiting longer between tries. If it still fails, tries it once more after every other building has finished, because a bad connection has often recovered by then.</td>
+</tr>
+<tr>
+<td><code>processing</code></td>
+<td>The file was downloaded whole, and <code>bsf</code> could not build the load curve from it.</td>
+<td>Writes the other load curves of the building and does not download it again: the same file would give the same error.</td>
+</tr>
+</tbody>
+</table>
+<p>A file counts as damaged when it cannot be read as Parquet or does not hold a whole year of rows: 8,760 rows for an hourly load curve, and 35,040 for a 15-minute one. The two 2022 ResStock releases with 2012 weather (<code>res_2022_amy2012_1</code> and <code>res_2022_amy2012_1.1</code>) include 29 February, so theirs have 8,784 and 35,136.</p>
+<p>A network failure is worth running the download again for. A processing failure is not: it points to a problem in the file or in <code>bsf</code>, and the <code>error</code> column of the log says what it was.</p>
+<p>Before it finishes, <code>bsf</code> compares the files you asked for with the files that are there. A file that is missing for any reason is reported, whether or not a download of it failed.</p>
+<h3 id="the-error-log">The error log<a class="headerlink" href="#the-error-log" title="Permanent link">&para;</a></h3>
+<p>The load curves that are missing are listed in <code>download_errors.csv</code> in the release folder, for example <code>data/res_2024_amy2018_2/download_errors.csv</code>. It has one row per missing file:</p>
+<table>
+<thead>
+<tr>
+<th>Column</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>bldg_id</code>, <code>release</code>, <code>state</code>, <code>upgrade</code>, <code>file_type</code></td>
+<td>The file that is missing.</td>
+</tr>
+<tr>
+<td><code>kind</code></td>
+<td><code>not_found</code>, <code>network</code> or <code>processing</code>.</td>
+</tr>
+<tr>
+<td><code>error</code></td>
+<td>The last error for this file.</td>
+</tr>
+<tr>
+<td><code>time</code></td>
+<td>When it last failed, in UTC.</td>
+</tr>
+<tr>
+<td><code>bsf_version</code></td>
+<td>The version of <code>bsf</code> that tried to download it.</td>
+</tr>
+</tbody>
+</table>
+<pre><code>bldg_id,release,state,upgrade,file_type,kind,error,time,bsf_version
+135603,res_2024_amy2018_2,NY,0,load_curve_hourly,not_found,HTTPStatusError: Client error '404 Not Found' for url ...,2026-12-29T18:04:11+00:00,1.7.1
+318905,res_2024_amy2018_2,NY,0,load_curve_hourly,network,ReadTimeout: ,2026-12-29T18:11:52+00:00,1.6.7
+</code></pre>
+<p>The log says what is missing now, not what has ever failed. Each download replaces the rows of the files it asked for: a file that arrived is taken out, and a file that is still missing gets its latest error. Rows of files that the download did not ask for, such as another state's, are kept. When nothing is missing, the log is deleted.</p>
+<p>The log is in the release folder and not in a data folder such as <code>load_curve_hourly/state=NY/upgrade=00/</code>, because Polars refuses to scan a folder that also holds a file of another type. If you copy a release folder to S3, copy the log with it, so that <a href="#missing-buildings-when-reading">the reader can warn about the missing buildings</a>.</p>
+<h3 id="the-exit-code">The exit code<a class="headerlink" href="#the-exit-code" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>What is missing after the download</th>
+<th>Exit code of <code>bsf</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Nothing</td>
+<td>0</td>
+</tr>
+<tr>
+<td>Only files NREL does not have</td>
+<td>0, with a warning that counts them</td>
+</tr>
+<tr>
+<td>At least one file with a network or processing failure</td>
+<td>1</td>
+</tr>
+</tbody>
+</table>
+<p>A script that runs <code>bsf</code> can therefore stop on exit code 1. It does not stop for buildings that no download can get. Running the same command again gets the files with a network failure. If it still exits with code 1 and the summary says files "were downloaded but could not be built", running it again will not help.</p>
+<p><code>fetch_bldg_data</code> never raises for a failed download. Check <code>ok</code> on what it returns:</p>
+<pre><code class="language-python">result = fetch_bldg_data(bldg_ids, (&quot;load_curve_hourly&quot;,), &quot;./data&quot;)
+if not result.ok:
+    raise RuntimeError(
+        f&quot;{len(result.network_failures)} files failed to download and&quot;
+        f&quot; {len(result.processing_failures)} could not be built&quot;
+    )
+</code></pre>
+<h3 id="running-a-download-again">Running a download again<a class="headerlink" href="#running-a-download-again" title="Permanent link">&para;</a></h3>
+<p>Run the same command, or the same <code>fetch_bldg_data</code> call, again. Load curves that are already in the output directory are left alone, and only the missing ones are downloaded. A building that lacks one of the load curve types you asked for is downloaded again, and only the types it lacks are written.</p>
+<p>Buildings NREL does not have are asked for again, once each. That costs one short request per building.</p>
+<p>To download every load curve again, including the ones that are there, add <code>--redownload</code> (or <code>redownload=True</code>).</p>
+<p>A load curve file gets its name only when it is complete. It is written in a scratch folder in the release folder (<code>.incomplete/</code>), checked, and then renamed. So a run that is killed halfway leaves no damaged file in the data folders, and the next run does not mistake a half-written file for a finished one. The scratch folder is removed at the end of a download that finishes.</p>
+<h3 id="missing-buildings-are-not-filled-in">Missing buildings are not filled in<a class="headerlink" href="#missing-buildings-are-not-filled-in" title="Permanent link">&para;</a></h3>
+<p><code>bsf</code> does not put zeros or averages in place of a building it could not download. Each building stands for a few hundred homes, so whether to leave a missing building out, reweight the others or do something else is a choice for whoever does the analysis. The error log gives the list of buildings to decide about.</p>
+<p><code>MixedUpgradeScenario</code> is the exception: it leaves out the buildings that lack a load curve at an upgrade it uses, and scales up the weights of the others. See <a href="../mixed_upgrades/#buildings-with-incomplete-load-curves">Buildings with incomplete load curves</a>.</p>
+<h3 id="missing-buildings-when-reading">Missing buildings when reading<a class="headerlink" href="#missing-buildings-when-reading" title="Permanent link">&para;</a></h3>
+<p>When <code>BuildStockRead</code> reads load curves, it checks the error log. If the log lists buildings that the read covers (the same load curve type, state and upgrade, and in the building list or sample if there is one), it warns (<code>MissingBuildingsWarning</code>) and says how many:</p>
+<pre><code>load_curve_hourly: 12 of the buildings this read covers could not be downloaded, so their rows are missing (9 that NREL does not have, 3 whose download failed and may work if it is run again). They are listed in data/res_2024_amy2018_2/download_errors.csv
+</code></pre>
+<p>The read still returns the rows of every other building. The warning is the same for both <a href="#bulk-layout-for-load-curves">layouts</a>, because the bulk layout is written from what was downloaded. A sum or an average over the result leaves those buildings out.</p>
+<p>The warning comes from the error log, so it only covers buildings a download reported. To check the folder itself, for example after files were copied or deleted, ask <a href="#which-buildings-are-stored">which buildings are stored</a>.</p>
+<h2 id="reading-downloaded-data">Reading downloaded data<a class="headerlink" href="#reading-downloaded-data" title="Permanent link">&para;</a></h2>
+<p><code>BuildStockRead</code> is the main interface for reading what <code>bsf</code> downloads. Use it for metadata and load curves, instead of opening the Parquet files by path with Polars, pandas or DuckDB.</p>
+<pre><code class="language-python">from buildstock_fetch.read import BuildStockRead
+
+# The folder given to bsf as --output_directory, on disk or in S3, and the release that was downloaded
+bsr = BuildStockRead(&quot;./data&quot;, &quot;res_2024_amy2018_2&quot;, states=&quot;NY&quot;)
+
+metadata = bsr.read_metadata(upgrades=&quot;0&quot;).collect()
+curves = bsr.read_load_curve_hourly(
+    upgrades=[&quot;0&quot;, &quot;4&quot;],
+    building_ids=[101, 105, 230],
+    columns=[&quot;bldg_id&quot;, &quot;timestamp&quot;, &quot;out.electricity.total.energy_consumption&quot;],
+).collect()
+</code></pre>
+<p>Every read returns a Polars <code>LazyFrame</code>, so nothing is read until you call <code>.collect()</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Method</th>
+<th>Reads</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>read_metadata</code></td>
+<td>Building characteristics</td>
+</tr>
+<tr>
+<td><code>read_load_curve_15min</code>, <code>read_load_curve_hourly</code>, <code>read_load_curve_daily</code>, <code>read_load_curve_monthly</code></td>
+<td>Load curves, from per-building files or the <a href="#bulk-layout-for-load-curves">bulk layout</a></td>
+</tr>
+<tr>
+<td><code>read_load_curve_annual</code></td>
+<td>Annual load curves</td>
+</tr>
+<tr>
+<td><code>read_parquets</code></td>
+<td>Any of the above, with the file type given as an argument</td>
+</tr>
+<tr>
+<td><code>stored_buildings</code></td>
+<td>No data: it lists <a href="#which-buildings-are-stored">which buildings have load curves stored</a>, and in which layout</td>
+</tr>
+<tr>
+<td><code>stored_upgrades</code></td>
+<td>No data: it lists <a href="#which-upgrades-are-stored">which upgrades each state has stored</a>, for any file type</td>
+</tr>
+</tbody>
+</table>
+<p>Reading through <code>BuildStockRead</code> matters because where and how the files are stored is <code>bsf</code>'s business, and it changes:</p>
+<ul>
+<li><strong>Load curves have two layouts.</strong> A folder can hold one file per building, the bulk layout, or both. <code>BuildStockRead</code> finds both and reads the one that is faster for the buildings you ask for: see <a href="#reading-either-layout">Reading either layout</a>. Code that opens <code>load_curve_hourly/state=NY/upgrade=00/*.parquet</code> itself sees only one of them, and finds no files in a folder that is stored in the bulk layout only.</li>
+<li><strong>The same rows and columns come back whichever layout is read</strong>, with <code>state</code> and <code>upgrade</code> added as columns.</li>
+<li><strong>A building stored in either layout is returned.</strong> Where the two layouts hold different buildings, each building is read from a layout that holds it: see <a href="#when-the-layouts-hold-different-buildings">When the layouts hold different buildings</a>.</li>
+<li><strong>Buildings that could not be downloaded are warned about.</strong> A read that covers them says how many are missing: see <a href="#missing-buildings-when-reading">Missing buildings when reading</a>.</li>
+<li><strong>Upgrades are checked.</strong> Asking for an upgrade that the release doesn't have, or that isn't downloaded for every state you named, raises an error that names the upgrade and lists the ones that are there. The error names the states that lack it. With no upgrade asked for, every upgrade that is downloaded is read, for each state that has it. See <a href="#which-upgrades-are-stored">Which upgrades are stored</a>.</li>
+<li><strong>Metadata of upgrade 0 has fewer columns than the other upgrades.</strong> <code>read_metadata</code> puts them in one table and leaves the missing values empty.</li>
+<li><strong>The same code reads a folder on your disk and a folder in S3.</strong></li>
+<li><strong><code>sample_n</code> and <code>random</code> pick a sample of buildings once</strong>, and every read of that reader returns those buildings.</li>
+</ul>
+<p>HPXML files, schedules and weather files are not tables, and <code>BuildStockRead</code> does not read them. Open those by their path: see <a href="#output-structure">Output Structure</a>.</p>
+<p>To combine several upgrades into adoption scenarios over time, use <code>MixedUpgradeScenario</code>, which reads through <code>BuildStockRead</code>: see <a href="../mixed_upgrades/">Mixed Upgrade Scenarios</a>.</p>
+<h2 id="bulk-layout-for-load-curves">Bulk layout for load curves<a class="headerlink" href="#bulk-layout-for-load-curves" title="Permanent link">&para;</a></h2>
+<p><code>bsf</code> downloads load curves as one Parquet file per building. That is slow to read when you need many buildings, most of all from S3, because every file costs at least one request. The bulk layout holds the same rows in a few large files, sorted by PUMA, in a folder of its own next to the per-building one:</p>
+<pre><code>data/res_2024_amy2018_2/
+├── load_curve_hourly/state=RI/upgrade=00/         one file per building
+│   ├── 100-0.parquet
+│   └── ...
+└── load_curve_hourly_bulk/state=RI/upgrade=00/    the bulk layout
+    ├── part-00000.parquet
+    ├── ...
+    └── part-00007.parquet
+</code></pre>
+<p>In the bulk layout:</p>
+<ul>
+<li>Buildings are sorted by <code>in.puma</code>, then <code>bldg_id</code>, and each building's rows by <code>timestamp</code>. A reader that filters on <code>in.puma</code> can skip the row groups it doesn't need.</li>
+<li>Buildings are split evenly into files, and each file evenly into row groups. A building is never split across two row groups.</li>
+<li>A row group holds at most 560,640 rows and a file at most 2,242,560. For hourly data that is 64 buildings per row group and 256 per file; for 15-minute data, 16 and 64.</li>
+<li>Two columns are added at the end: <code>in.puma</code>, and <code>bsf_version</code>, the version of <code>bsf</code> that downloaded the building. <code>bsf_version</code> is empty when the version isn't known.</li>
+</ul>
+<p>It covers the four load curve types that <code>bsf</code> writes one file per building: <code>load_curve_15min</code>, <code>load_curve_hourly</code>, <code>load_curve_daily</code> and <code>load_curve_monthly</code>.</p>
+<p>A download still writes per-building files. For now, the bulk layout is made by converting a folder you already have. <code>BuildStockRead</code> reads either layout, and where both are stored it reads the one that is faster for the buildings you ask for: see <a href="#reading-either-layout">Reading either layout</a>.</p>
+<h3 id="converting-a-folder">Converting a folder<a class="headerlink" href="#converting-a-folder" title="Permanent link">&para;</a></h3>
+<p><code>bsf convert</code> takes two arguments: the data folder, on disk or in S3, and the name of a release folder inside it. It writes the other layout next to what that release folder holds. The files it reads are left as they are.</p>
+<pre><code class="language-bash"># Per-building files to the bulk layout, for every load curve type, state and upgrade of the release
+bsf convert ./data res_2024_amy2018_2
+
+# Only New York's hourly curves, recording which bsf version downloaded them
+bsf convert ./data res_2024_amy2018_2 --file_type load_curve_hourly --states NY --bsf_version 1.6.7
+
+# The bulk layout back to per-building files, for the buildings listed in a file
+bsf convert ./data res_2024_amy2018_2 --to per_building --bldg_ids_file my_buildings.csv
+
+# Whichever layout is missing: per-building files where only the bulk layout is stored, and the other way round
+bsf convert ./data res_2024_amy2018_2 --to both
+
+# A release folder in S3: read from the bucket and written back to it
+bsf convert s3://my-bucket/data res_2024_amy2018_2 --states NY
+</code></pre>
+<p>The release folder can have any name. It doesn't have to be a release <code>bsf</code> downloads.</p>
+<p>Writing the bulk layout needs each building's PUMA, and reads it from the release's own metadata: <code>&lt;release&gt;/metadata/state=XX/upgrade=NN/*.parquet</code>, the layout <code>bsf</code> downloads. If a state to convert has no metadata there, the conversion stops before it writes anything. To read the PUMAs from somewhere else, pass <code>--metadata</code> with a path inside the data folder: a metadata folder in that layout, or one Parquet file with a <code>bldg_id</code> column and a PUMA column.</p>
+<pre><code class="language-bash"># A copy of a release that has no metadata of its own: take the PUMAs from the original's
+bsf convert ./data my_copy --metadata res_2024_amy2018_2/metadata
+</code></pre>
+<p><code>--to</code> says which layout to write:</p>
+<table>
+<thead>
+<tr>
+<th><code>--to</code></th>
+<th>Reads</th>
+<th>Writes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>bulk</code> (the default)</td>
+<td>Per-building files</td>
+<td>The bulk layout</td>
+</tr>
+<tr>
+<td><code>per_building</code></td>
+<td>The bulk layout</td>
+<td>Per-building files, one per building</td>
+</tr>
+<tr>
+<td><code>both</code></td>
+<td>Whichever of the two is stored</td>
+<td>The other one</td>
+</tr>
+</tbody>
+</table>
+<p><code>--to both</code> decides for each load curve type, state and upgrade on its own, so one run can write the bulk layout for one state and per-building files for another.</p>
+<p>Where both layouts are already stored, it checks that the two hold the same buildings: every building in the bulk files has a per-building file, and the other way round. If they do, it writes nothing. If they don't, it completes both, so that each holds every building of either:</p>
+<ol>
+<li>The buildings that only the bulk layout has get a per-building file, written from the bulk files.</li>
+<li>If some buildings have a per-building file only, the bulk folder is written again from the per-building files, which now hold every building. The new folder takes the place of the old one without <code>--replace</code>, because nothing is lost: it holds every building the old one did.</li>
+</ol>
+<p>The summary lists the folders it completed, with the number of buildings each layout was missing. Three things to know about this:</p>
+<ul>
+<li>The check compares which buildings are there, not their rows. A building counts as having a per-building file when the folder holds a file with the name <code>bsf</code> gives it, <code>&lt;bldg_id&gt;-&lt;upgrade&gt;.parquet</code>.</li>
+<li>When the bulk folder is written again, a building that was in both layouts gets the rows of its per-building file. It keeps the <code>bsf_version</code> the old bulk folder recorded for it; a building that is new to the bulk folder gets the one you pass as <code>--bsf_version</code>, or none.</li>
+<li>Writing the bulk folder again needs the PUMA of every building, so the metadata has to list them all. If it doesn't, the conversion stops before it writes anything.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>--to</code></td>
+<td>The layout to write: <code>bulk</code> (the default), <code>per_building</code> or <code>both</code></td>
+</tr>
+<tr>
+<td><code>--file_type</code>, <code>-f</code></td>
+<td>Load curve types to convert (space-separated). Default: all found</td>
+</tr>
+<tr>
+<td><code>--states</code>, <code>-st</code></td>
+<td>States to convert (space-separated). Default: all found</td>
+</tr>
+<tr>
+<td><code>--upgrade_id</code>, <code>-u</code></td>
+<td>Upgrade IDs to convert (space-separated). Default: all found</td>
+</tr>
+<tr>
+<td><code>--metadata</code></td>
+<td>When writing the bulk layout: where each building's PUMA is read from, as a path inside the data folder. Default: the release's own <code>metadata</code> folder</td>
+</tr>
+<tr>
+<td><code>--bsf_version</code></td>
+<td>When writing the bulk layout: the <code>bsf</code> version that downloaded the files. The files don't record it, so the column stays empty unless you pass it. Not with <code>--to per_building</code></td>
+</tr>
+<tr>
+<td><code>--bldg_ids_file</code>, <code>-b</code></td>
+<td>With <code>--to per_building</code>: only write these buildings. Same file formats as for a download</td>
+</tr>
+<tr>
+<td><code>--rows_per_row_group</code></td>
+<td>When writing the bulk layout: the most rows in a row group. Default 560,640</td>
+</tr>
+<tr>
+<td><code>--rows_per_file</code></td>
+<td>When writing the bulk layout: the most rows in a file. Default 2,242,560</td>
+</tr>
+<tr>
+<td><code>--replace</code></td>
+<td>When writing the bulk layout: delete what a target folder already holds, and write the converted data in its place. When writing per-building files: overwrite the files of the buildings being converted</td>
+</tr>
+<tr>
+<td><code>--workers</code></td>
+<td>Number of files to work on at the same time. Default 4</td>
+</tr>
+</tbody>
+</table>
+<p>The same conversion from Python:</p>
+<pre><code class="language-python">from buildstock_fetch.bulk import convert_load_curves
+
+conversion = convert_load_curves(
+    &quot;./data&quot;,
+    &quot;res_2024_amy2018_2&quot;,
+    to=&quot;bulk&quot;,
+    file_types=[&quot;load_curve_hourly&quot;],
+    states=[&quot;NY&quot;],
+    bsf_version=&quot;1.6.7&quot;,
+)
+for folder in conversion.folders:
+    print(folder.layout, folder.target, folder.buildings, folder.files)
+</code></pre>
+<p>For S3, pass the data folder as a string: <code>convert_load_curves("s3://my-bucket/data", "res_2024_amy2018_2")</code>.</p>
+<h3 id="converting-in-s3">Converting in S3<a class="headerlink" href="#converting-in-s3" title="Permanent link">&para;</a></h3>
+<p>Give <code>bsf convert</code> an <code>s3://</code> location and it reads the files from the bucket and writes the converted ones back to it. Nothing is stored on your disk, so you don't need to download the folder first or upload it afterwards.</p>
+<ul>
+<li><strong>Credentials and region</strong> come from your usual AWS settings: the same environment variables, profile or instance role that the <code>aws</code> command uses. The conversion needs to list, read, write and delete objects under the release folder.</li>
+<li><strong>Run it close to the bucket.</strong> Every file is read over the network, and a state has thousands of per-building files. From a machine in the bucket's AWS region, such as an EC2 instance, that is fast and has no transfer cost. From a laptop, the whole state travels down and up again over your own connection.</li>
+<li><strong>The last step is not instant in S3.</strong> The converted files are first written under a temporary name in the same bucket (<code>.bsf-convert-...</code> inside the release folder) and then copied to their place, because S3 cannot rename a folder. That copy happens inside S3, without the data passing through your machine, and is short next to the conversion itself. If the process is killed during the copy, the target folder holds only some of the files: run the same command again with <code>--replace</code>. Up to that step, a conversion that fails leaves the bucket as it was. A process that is killed outright can also leave unfinished uploads behind, which don't show up as files; a bucket lifecycle rule for incomplete multipart uploads removes them.</li>
+<li><strong><code>--replace</code> when writing the bulk layout</strong> deletes the files of the old bulk folder before it copies the new ones in. In a bucket with versioning turned on, S3 keeps the old files as earlier versions.</li>
+<li><strong>A converted file can be at most 5 GB,</strong> the most S3 copies in one step. Files at the default sizes are far below that (about 350 MB for hourly data). The conversion checks this before it changes the target.</li>
+</ul>
+<h3 id="what-to-know-before-converting">What to know before converting<a class="headerlink" href="#what-to-know-before-converting" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Existing data is never overwritten by accident.</strong> The conversion checks before it writes anything, and stops if it would overwrite data:<ul>
+<li><em>To bulk:</em> it stops if the bulk folder already holds data. With <code>--replace</code>, the new folder takes the place of the old one.</li>
+<li><em>To per-building:</em> files are added next to the ones already there, so you can convert one list of buildings now and another later. It stops only if a building it would write already has a file. With <code>--replace</code>, those buildings' files are overwritten; other buildings' files are never touched.</li>
+<li><em>To both:</em> a folder stored in one layout is written in the other as above. A folder stored in both layouts with different buildings is the one case where a bulk folder is written again without <code>--replace</code>: the new one holds every building the old one did, and those that only had a per-building file.</li>
+</ul>
+</li>
+<li><strong>A conversion that fails or is interrupted leaves the target as it was.</strong> Everything is first written under a temporary name (<code>.bsf-convert-...</code> inside the release folder) and moved into place when it is complete. If the process is killed outright, that temporary folder can be left behind; it is safe to delete. For the one exception in S3, see <a href="#converting-in-s3">Converting in S3</a>.</li>
+<li><strong>Space.</strong> The source files stay, so the conversion needs room for a second copy of what it converts, on the disk or in the bucket that holds the release folder.</li>
+<li><strong>Memory and time.</strong> Each worker holds one row group in memory and needs about 1.5 GB at the default sizes. Converting Rhode Island's hourly curves on disk (1,911 buildings, 2.9 GB) on a 10-core laptop took 13 seconds and peaked at 6.6 GB with the default 4 workers, and 31 seconds and 2.1 GB with <code>--workers 1</code>.</li>
+<li><strong>PUMAs come from the release's metadata,</strong> or from the metadata you name with <code>--metadata</code>. A building's PUMA doesn't depend on the upgrade, so the metadata of any upgrade of its state will do. A state with no metadata stops the conversion before anything is written, and so does a building that the metadata of its state doesn't list. Writing per-building files needs none of this, because the PUMA is already in the bulk files.</li>
+<li><strong>Going back to per-building files drops <code>in.puma</code> and <code>bsf_version</code>,</strong> so the files have the same columns as the ones <code>bsf</code> downloads and can share a folder with them.</li>
+<li><strong>All files of a folder must have the same columns.</strong> If they don't, for example because they were downloaded with different <code>bsf</code> versions, the conversion stops and names the columns that differ.</li>
+<li><strong>ComStock releases that list a building once per county</strong> (<code>com_2024_amy2018_2</code> and the 2025 releases) are not covered, because their metadata gives such a building more than one PUMA.</li>
+</ul>
+<h3 id="reading-either-layout">Reading either layout<a class="headerlink" href="#reading-either-layout" title="Permanent link">&para;</a></h3>
+<p><code>BuildStockRead</code> finds load curves in both folders. You don't say which layout to read:</p>
+<pre><code class="language-python">from buildstock_fetch.read import BuildStockRead
+
+bsr = BuildStockRead(&quot;s3://my-bucket/data&quot;, &quot;res_2024_amy2018_2&quot;, states=&quot;NY&quot;)
+curves = bsr.read_load_curve_hourly(
+    upgrades=&quot;0&quot;,
+    building_ids=my_buildings,
+    columns=[&quot;bldg_id&quot;, &quot;timestamp&quot;, &quot;out.electricity.total.energy_consumption&quot;],
+)
+</code></pre>
+<p>The rows and the columns are the same whichever layout is read, and <code>state</code> and <code>upgrade</code> are added as before. <code>in.puma</code> and <code>bsf_version</code> are left out unless you name them in <code>columns</code>, which reads the bulk layout. The order of the rows is not the same: sort if it matters.</p>
+<p>Which layout is read is decided for each state and upgrade:</p>
+<table>
+<thead>
+<tr>
+<th>What is stored</th>
+<th>No building list</th>
+<th>A building list, or <code>sample_n</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Per-building files only</td>
+<td>Per-building files</td>
+<td>The listed buildings' files, by name</td>
+</tr>
+<tr>
+<td>Bulk layout only</td>
+<td>Bulk layout</td>
+<td>Bulk layout, and a <a href="#when-per-building-files-are-missing">warning</a> if per-building files would be much faster</td>
+</tr>
+<tr>
+<td>Both</td>
+<td>Bulk layout</td>
+<td>Whichever has the lower estimate</td>
+</tr>
+</tbody>
+</table>
+<p>An upgrade counts as available when either layout holds it, and so does a building.</p>
+<p>Give the columns you need as <code>columns=</code>, not with <code>.select()</code> afterwards. The estimate counts the columns given there, and counts every column when there are none, which makes the bulk layout look far more expensive than it is.</p>
+<h4 id="how-the-reader-chooses-a-layout">How the reader chooses a layout<a class="headerlink" href="#how-the-reader-chooses-a-layout" title="Permanent link">&para;</a></h4>
+<p>Neither layout is faster for every read. Per-building files cost a few requests per building, however the buildings are spread. The bulk layout costs few requests, but a row group is downloaded whole, with the 63 buildings you didn't ask for. So what matters is where the listed buildings sit in the files. For each layout the reader estimates</p>
+<pre><code>seconds = bytes to download ÷ download speed  +  requests ÷ 10 × seconds per request
+</code></pre>
+<p>and reads the layout with the lower estimate. About 10 requests are under way at a time, hence the ÷ 10.</p>
+<ul>
+<li><strong>Bulk layout.</strong> The reader looks up the PUMA of every listed building in the building list that ships with <code>bsf</code>, and filters "this PUMA and these buildings, or that PUMA and those buildings". From the footers of the bulk files it works out which row groups that filter leaves, with the rule Polars itself uses to skip row groups. The bytes are those row groups' selected columns; the requests are a few per file and per row group.</li>
+<li><strong>Per-building files.</strong> The reader asks S3 for the size of each listed building's file. The bytes are the selected columns of those files; the requests are four or five per file: its size, its footer in two reads, and its data.</li>
+</ul>
+<p>No data is downloaded to decide. The footers are read once per reader and kept. Polars only decompresses the rows that pass the filter, which are the same rows in both layouts, so the estimate counts downloading only.</p>
+<p>For example, take 230 of New York's 33,790 buildings and five columns, read from a laptop at 12 MB per second and 90 ms per request:</p>
+<table>
+<thead>
+<tr>
+<th>The 230 buildings are</th>
+<th>Bulk layout</th>
+<th>Per-building files</th>
+<th>Read</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>All in one PUMA</td>
+<td>2 files, 5 row groups, 13 MB: about 1 s</td>
+<td>230 files, 22 MB: about 12 s</td>
+<td>Bulk layout</td>
+</tr>
+<tr>
+<td>Scattered across the state</td>
+<td>115 files, 201 row groups, 529 MB: about 51 s</td>
+<td>230 files, 22 MB: about 12 s</td>
+<td>Per-building files</td>
+</tr>
+</tbody>
+</table>
+<p>For a list scattered across New York, the estimate changes over to the bulk layout at about these sizes:</p>
+<table>
+<thead>
+<tr>
+<th>Connection</th>
+<th>A few columns</th>
+<th>All 142 columns</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>EC2 in the bucket's region (400 MB per second, 15 ms per request)</td>
+<td>450 buildings</td>
+<td>13,500 buildings</td>
+</tr>
+<tr>
+<td>Laptop (12 MB per second, 90 ms per request)</td>
+<td>2,400 buildings</td>
+<td>25,500 buildings</td>
+</tr>
+</tbody>
+</table>
+<p>These numbers come from the estimate, for a made-up state with the size and layout of New York's hourly load curves. What has been checked against real reads:</p>
+<ul>
+<li>The row groups, the requests and the bytes the estimate counts match what Polars does, for both layouts. The tests check this.</li>
+<li>For per-building files read from S3 on a laptop, the estimate was within a quarter of the real time for reads of 60 to 120 files, and it was 0.6 s under on a read of 12 files that took 1.3 s.</li>
+<li>Reads of the bulk layout from S3 have not been timed against the estimate yet.</li>
+</ul>
+<p>On a disk both layouts read in well under a second for a few hundred buildings, and the estimate, which counts downloading, is not a good guide to the small differences there.</p>
+<p>The reader logs each choice at <code>INFO</code> level, with both estimates, and keeps the choices of the last read in <code>bsr.last_layout_choices</code>:</p>
+<pre><code>load_curve_hourly, NY, upgrade 0: reading the bulk layout. It has the lower estimate for these 230 buildings. Bulk layout: about 1 s (2 files, 16 requests, 13 MB). Per-building files: about 12 s (230 files, 1,149 requests, 22 MB).
+</code></pre>
+<p>Two things the choice relies on:</p>
+<ul>
+<li><strong>The two folders hold the same buildings.</strong> If a listed building that the building list puts in the state has no per-building file, the bulk layout is read. Every listed building that is stored in the layout that is read is returned; the building list is only used to find buildings faster.</li>
+<li><strong>A bulk folder stores each building under the PUMA the building list gives it.</strong> <code>bsf convert</code> takes the PUMA from the release's metadata, which is where the building list got it, so the two agree for data downloaded from NREL. For a folder written with other PUMAs by <code>write_bulk_load_curves</code>, the reader notices and filters by building ID alone, which skips far fewer row groups.</li>
+</ul>
+<h4 id="settings">Settings<a class="headerlink" href="#settings" title="Permanent link">&para;</a></h4>
+<table>
+<thead>
+<tr>
+<th>Argument</th>
+<th>Where</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>layout</code></td>
+<td><code>read_load_curve_*</code>, <code>read_parquets</code></td>
+<td><code>"auto"</code> (the default) chooses. <code>"bulk"</code> or <code>"per_building"</code> reads that layout, and raises <code>LayoutNotFoundError</code> where it isn't stored</td>
+</tr>
+<tr>
+<td><code>columns</code></td>
+<td><code>read_load_curve_*</code>, <code>read_parquets</code></td>
+<td>The columns to return, in this order. They are what the estimate counts</td>
+</tr>
+<tr>
+<td><code>download_mb_per_second</code></td>
+<td><code>BuildStockRead(...)</code></td>
+<td>The download speed to assume, in megabytes per second. A 130 Mbps connection is about 16</td>
+</tr>
+<tr>
+<td><code>seconds_per_request</code></td>
+<td><code>BuildStockRead(...)</code></td>
+<td>The time one request takes</td>
+</tr>
+</tbody>
+</table>
+<p>When you don't give the last two, the reader measures them the first time a choice depends on them, from one bulk file: it opens eight connections, makes three small requests one after the other, then eight downloads of 1 MB at the same time. That takes one to two seconds from a laptop and is done once per reader. Give them when you already know your connection, or to see what the reader would choose elsewhere:</p>
+<pre><code class="language-python">on_ec2 = BuildStockRead(data_path, release, states=&quot;NY&quot;, download_mb_per_second=400, seconds_per_request=0.015)
+</code></pre>
+<p>The first read of a state and upgrade from S3 also reads the footers of its bulk files and asks for the sizes of the listed per-building files. From a laptop that took 1 to 2 seconds for 170 buildings.</p>
+<h4 id="when-per-building-files-are-missing">When per-building files are missing<a class="headerlink" href="#when-per-building-files-are-missing" title="Permanent link">&para;</a></h4>
+<p>When only the bulk layout is stored, the reader still estimates what per-building files would take. If they would take less than half the time and save at least 30 seconds, it warns (<code>PerBuildingFilesFasterWarning</code>), reads the bulk layout anyway, and prints two commands that get per-building files for the listed buildings:</p>
+<pre><code>load_curve_hourly, NY, upgrade 0: only the bulk layout is stored, and per-building files would be much faster for these 230 buildings. Bulk layout: about 51 s (115 files, 747 requests, 529 MB). Per-building files: about 12 s (230 files, 1,149 requests, 22 MB).
+To get per-building files for them, save their IDs in a file with one ID per line (here bldg_ids.txt), then either write them from the bulk layout:
+  bsf convert s3://my-bucket/data res_2024_amy2018_2 --to per_building --file_type load_curve_hourly --states NY --upgrade_id 0 --bldg_ids_file bldg_ids.txt
+or download them from NREL again to a folder on your disk, and copy them to the bucket:
+  bsf --product resstock --release_year 2024 --weather_file amy2018 --release_version 2 --file_type load_curve_hourly --states NY --upgrade_id 0 --bldg_ids_file bldg_ids.txt --output_directory ./data
+  aws s3 sync ./data/res_2024_amy2018_2/load_curve_hourly/state=NY/upgrade=00/ s3://my-bucket/data/res_2024_amy2018_2/load_curve_hourly/state=NY/upgrade=00/
+</code></pre>
+<p>Nothing is downloaded or converted for you. A list of buildings can also be given to <code>bsf convert</code> as a CSV or Parquet file with a <code>bldg_id</code> column. The two thresholds keep the warning for reads where it pays: half the time rules out near ties, where the estimate isn't precise enough to tell, and 30 seconds rules out short reads, where converting would take longer than it saves.</p>
+<h4 id="when-the-layouts-hold-different-buildings">When the layouts hold different buildings<a class="headerlink" href="#when-the-layouts-hold-different-buildings" title="Permanent link">&para;</a></h4>
+<p>The two layouts of a state and upgrade are meant to hold the same buildings. They stop doing so when buildings are downloaded after a conversion, because a download writes per-building files and leaves the bulk folder as it was, or when files of one layout are deleted.</p>
+<p>A read still returns every building that either layout holds. It reads the layout from the table above, and takes the buildings that layout doesn't hold from the other one:</p>
+<ul>
+<li><strong>The bulk layout is read, and a building only has a per-building file:</strong> its rows are read from that file.</li>
+<li><strong>Per-building files are read, and a listed building only is in the bulk layout:</strong> its rows are read from the bulk layout.</li>
+</ul>
+<p><code>last_layout_choices</code> and the log say when this happened, for example "1 of them are only stored as per-building files, and are read from those."</p>
+<p>To find out, the reader looks at the <code>bldg_id</code> column of the row groups it is about to download, which adds about one small request per row group. A read with no building list looks at the whole bulk folder and lists the folder of per-building files. This only happens where both layouts are stored, and what the reader learns about a bulk folder it keeps for its later reads.</p>
+<p>There are two exceptions, where a building that is only stored in the other layout is left out:</p>
+<ul>
+<li><strong>A layout was asked for.</strong> <code>layout="bulk"</code> or <code>layout="per_building"</code> reads that layout only.</li>
+<li><strong><code>in.puma</code> or <code>bsf_version</code> was asked for.</strong> These columns are only in the bulk layout, so only the bulk layout is read.</li>
+</ul>
+<p>To make both layouts hold every building again, run <code>bsf convert &lt;data folder&gt; &lt;release&gt; --to both</code>.</p>
+<h3 id="which-upgrades-are-stored">Which upgrades are stored<a class="headerlink" href="#which-upgrades-are-stored" title="Permanent link">&para;</a></h3>
+<p><code>stored_upgrades</code> lists the upgrades each state has stored for one file type. It lists folders and reads no file. Use it to check, state by state, that the upgrades you need are there before you read them:</p>
+<pre><code class="language-python">bsr = BuildStockRead(&quot;s3://my-bucket/data&quot;, &quot;res_2024_amy2018_2&quot;, states=[&quot;RI&quot;, &quot;CT&quot;])
+bsr.stored_upgrades(&quot;load_curve_hourly&quot;)
+</code></pre>
+<pre><code>┌───────┬─────────┐
+│ state ┆ upgrade │
+╞═══════╪═════════╡
+│ CT    ┆ 0       │
+│ RI    ┆ 0       │
+│ RI    ┆ 2       │
+└───────┴─────────┘
+</code></pre>
+<p>It returns a Polars <code>DataFrame</code> with one row for each state and upgrade stored. A state with nothing stored has no row. It takes any file type:</p>
+<table>
+<thead>
+<tr>
+<th>File type</th>
+<th>When a state has an upgrade</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>15-minute, hourly, daily and monthly load curves</td>
+<td>Either layout holds it</td>
+</tr>
+<tr>
+<td>Metadata</td>
+<td>The state has the metadata file this reader reads, <code>metadata.parquet</code> or <code>metadata-sb.parquet</code></td>
+</tr>
+<tr>
+<td>Any other, such as annual load curves</td>
+<td>The upgrade's folder is there</td>
+</tr>
+</tbody>
+</table>
+<p>A read follows one rule for every file type:</p>
+<ul>
+<li><strong>An upgrade you ask for has to be stored for every state of the reader.</strong> Those are the <code>states</code> you gave it, or with none given, the states that have files of the type. If a state lacks the upgrade, the read raises <code>UpgradeNotFoundError</code> and names the state. Here, <code>bsr.read_load_curve_hourly(upgrades="2")</code> fails with "Upgrade 2 is not found on disk for release res_2024_amy2018_2. States without it: CT." Reading the other states alone would leave Connecticut out of the result without saying so.</li>
+<li><strong>With no upgrade asked for, everything stored is read</strong>, each state with the upgrades it has. Here that is the three rows of the table.</li>
+</ul>
+<p>The error has the states as an attribute too: <code>states_without</code> gives, for each missing upgrade, the states that lack it.</p>
+<h3 id="which-buildings-are-stored">Which buildings are stored<a class="headerlink" href="#which-buildings-are-stored" title="Permanent link">&para;</a></h3>
+<p><code>stored_buildings</code> lists the buildings that have load curves stored, without reading the load curves. Use it to check a folder before a long read, for example whether every building of your list has a load curve at the upgrade you need:</p>
+<pre><code class="language-python">bsr = BuildStockRead(&quot;s3://my-bucket/data&quot;, &quot;res_2024_amy2018_2&quot;, states=&quot;RI&quot;)
+stored = bsr.stored_buildings(&quot;load_curve_hourly&quot;, upgrades=[&quot;0&quot;, &quot;2&quot;])
+</code></pre>
+<pre><code>┌───────┬─────────┬─────────┬──────────────┬───────┐
+│ state ┆ upgrade ┆ bldg_id ┆ per_building ┆ bulk  │
+╞═══════╪═════════╪═════════╪══════════════╪═══════╡
+│ RI    ┆ 0       ┆ 373     ┆ true         ┆ true  │
+│ RI    ┆ 0       ┆ 590     ┆ true         ┆ false │
+│ …     ┆ …       ┆ …       ┆ …            ┆ …     │
+│ RI    ┆ 2       ┆ 373     ┆ false        ┆ true  │
+└───────┴─────────┴─────────┴──────────────┴───────┘
+</code></pre>
+<p>It returns a Polars <code>DataFrame</code> with one row for each state, upgrade and building stored. A building that neither layout holds has no row.</p>
+<table>
+<thead>
+<tr>
+<th>Column</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>state</code>, <code>upgrade</code></td>
+<td>As a read adds them to load curves</td>
+</tr>
+<tr>
+<td><code>bldg_id</code></td>
+<td>The building</td>
+</tr>
+<tr>
+<td><code>per_building</code></td>
+<td>Whether the building has a per-building file, by the name <code>bsf</code> gives it (<code>&lt;building ID&gt;-&lt;upgrade&gt;.parquet</code>)</td>
+</tr>
+<tr>
+<td><code>bulk</code></td>
+<td>Whether the bulk layout has rows for the building</td>
+</tr>
+</tbody>
+</table>
+<p>A building with a row is one that a read returns, with the two exceptions <a href="#when-the-layouts-hold-different-buildings">above</a>. The arguments work as they do for a read: <code>upgrades</code> and <code>building_ids</code> narrow the list, the reader's <code>states</code> and <code>sample_n</code> apply, and an upgrade that isn't stored raises an error. It covers the load curve types that have layouts: 15-minute, hourly, daily and monthly.</p>
+<p>To list the buildings of your list that are missing at an upgrade:</p>
+<pre><code class="language-python">have = set(bsr.stored_buildings(&quot;load_curve_hourly&quot;, upgrades=&quot;2&quot;, building_ids=my_buildings)[&quot;bldg_id&quot;])
+missing = sorted(set(my_buildings) - have)
+</code></pre>
+<p>The per-building files are found by listing their folder. The buildings of the bulk layout are read from its <code>bldg_id</code> column, which is small: 88 KB of the 2.6 GB of Rhode Island's hourly curves at upgrade 0 (1,911 buildings). On disk the call took 0.08 seconds for that folder.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Maintained by <a href="https://switchbox-data.com">switchbox-data</a>.
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+        
+<div class="md-social">
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://github.com/switchbox-data/buildstock-fetch" target="_blank" rel="noopener" title="github.com" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+    </a>
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://pypi.org/project/buildstock-fetch" target="_blank" rel="noopener" title="pypi.org" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.8 200.5c-7.7-30.9-22.3-54.2-53.4-54.2h-40.1v47.4c0 36.8-31.2 67.8-66.8 67.8H172.7c-29.2 0-53.4 25-53.4 54.3v101.8c0 29 25.2 46 53.4 54.3 33.8 9.9 66.3 11.7 106.8 0 26.9-7.8 53.4-23.5 53.4-54.3v-40.7H226.2v-13.6h160.2c31.1 0 42.6-21.7 53.4-54.2 11.2-33.5 10.7-65.7 0-108.6M286.2 444.7a20.4 20.4 0 1 1 0-40.7 20.4 20.4 0 1 1 0 40.7M167.8 248.1h106.8c29.7 0 53.4-24.5 53.4-54.3V91.9c0-29-24.4-50.7-53.4-55.6-35.8-5.9-74.7-5.6-106.8.1-45.2 8-53.4 24.7-53.4 55.6v40.7h106.9v13.6h-147c-31.1 0-58.3 18.7-66.8 54.2-9.8 40.7-10.2 66.1 0 108.6 7.6 31.6 25.7 54.2 56.8 54.2H101v-48.8c0-35.3 30.5-66.4 66.8-66.4m-6.6-183.4a20.4 20.4 0 1 1 0 40.8 20.4 20.4 0 1 1 0-40.8"/></svg>
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": [], "search": "../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.d7400e89.min.js"></script>
+      
+    
+  </body>
+</html>
