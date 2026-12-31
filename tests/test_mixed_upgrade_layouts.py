@@ -154,3 +154,27 @@ def test_building_with_no_load_curve_at_its_upgrade_is_reported_in_every_layout(
         f"stored at that upgrade, so their rows are missing (example IDs: [{missing}])"
         for year, adopters in ((1, 10), (2, 20))
     ]
+
+
+def test_building_stored_in_one_layout_only_is_read_and_not_reported(
+    tmp_path: Path, bldg_ids: list[int], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Both layouts are stored, and at upgrade 2 they hold different buildings. Either layout counts."""
+    only_a_file, only_in_bulk = adopter_in_year_1(tmp_path, bldg_ids), bldg_ids[0]
+    data_path = write_data(tmp_path / "data", bldg_ids, "both", without=[only_a_file])
+    # One building is downloaded after the conversion, and another loses its per-building file.
+    files = data_path / RELEASE / "load_curve_hourly" / f"state={STATE}" / f"upgrade={UPGRADE:02d}"
+    load_curve(only_a_file, UPGRADE).write_parquet(files / f"{only_a_file}-{UPGRADE}.parquet")
+    (files / f"{only_in_bulk}-{UPGRADE}.parquet").unlink()
+    mus = scenario(data_path)
+    stored = mus.baseline_reader.stored_buildings("load_curve_hourly", str(UPGRADE), [only_a_file, only_in_bulk])
+    assert sorted(stored.select("bldg_id", "per_building", "bulk").rows()) == sorted([
+        (only_a_file, True, False),
+        (only_in_bulk, False, True),
+    ])
+
+    with caplog.at_level(logging.WARNING, logger="buildstock_fetch"):
+        rows = mus.read_load_curve_hourly().select(COLUMNS).collect().sort(COLUMNS)
+
+    assert rows.equals(expected_rows(mus))
+    assert not caplog.records

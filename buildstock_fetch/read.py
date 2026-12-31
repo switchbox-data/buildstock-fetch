@@ -2,7 +2,7 @@ import logging
 import warnings
 from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 from random import Random
@@ -215,6 +215,13 @@ class _Listed:
     """The size of each listed building's per-building file, for the ones that exist."""
 
 
+def _as_one(frames: Sequence[pl.LazyFrame]) -> pl.LazyFrame | None:
+    """The frames one after the other as one frame. None when there are none."""
+    if not frames:
+        return None
+    return frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical")
+
+
 @final
 class _LoadCurves:
     """Reads the load curves of one release folder from whichever layout is faster.
@@ -317,9 +324,7 @@ class _LoadCurves:
                         pl.lit(int(partition.upgrade), dtype=pl.Int64).alias("upgrade"),
                     )
                 )
-        if not frames:
-            return None, choices
-        return (frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical")), choices
+        return _as_one(frames), choices
 
     def no_rows(self, partition: _Partition, columns: Sequence[str] | None) -> pl.LazyFrame:
         """A frame with the usual columns and no rows, from the files of one state and upgrade."""
@@ -359,6 +364,14 @@ class _LoadCurves:
             return None, None
         if chosen == "bulk":
             frame = self._scan_bulk(partition, sorted(bulk_files), None, columns)
+            # The two layouts are meant to hold the same buildings. Where they don't, the
+            # buildings that only have a per-building file are read from it.
+            with_a_file = self._buildings_with_a_file(partition) if layout == "auto" else set()
+            if with_a_file:
+                only_files = sorted(with_a_file - self._buildings_in_bulk(partition))
+                if only_files:
+                    frame = pl.concat([frame, self._scan_files_of(partition, only_files)], how="vertical")
+                    reason += f" {len(only_files):,} buildings are only stored as per-building files, and are read from those."
         else:
             frame = self._scan_per_building(partition, None)
         return frame, LayoutChoice(file_type, partition.state, partition.upgrade, chosen, reason)
@@ -373,8 +386,11 @@ class _LoadCurves:
     ) -> tuple[pl.LazyFrame | None, LayoutChoice | None]:
         """Read a list of buildings from the layout that is faster for this list.
 
-        Every listed building that is stored is returned. bsf's building list is only used
-        to find buildings faster and to estimate, never to leave a building out.
+        Every listed building that is stored is returned, unless a layout was asked for: then
+        only the buildings of that layout are. The two layouts are meant to hold the same
+        buildings. Where they don't, a listed building that the layout read doesn't hold is
+        read from the other one. bsf's building list is only used to find buildings faster
+        and to estimate, never to leave a building out.
         """
         ids = sorted(set(bldg_ids))
         if not ids:
@@ -392,8 +408,10 @@ class _LoadCurves:
         files: dict[str, int] = {}
         if partition.per_building is not None and layout != "bulk":
             files = self._store.file_sizes(partition.per_building, list(file_of))
+        stored: list[RowGroup] = []
         row_groups: list[RowGroup] = []
-        keep = keep_ids = pl.col("bldg_id").is_in(ids)
+        by_puma = False
+        keep = pl.col("bldg_id").is_in(ids)
         if partition.bulk is not None and bulk_files and layout != "per_building":
             stored = self._bulk_row_groups(partition.bulk, bulk_files)
             by_puma = self._bulk_follows_building_list(partition, stored)
@@ -407,17 +425,89 @@ class _LoadCurves:
         listed = _Listed(len(expected), missing, bulk_files, row_groups, files)
         choice = self._choose(file_type, partition, listed, columns, layout)
         if choice.layout == "bulk":
-            # Polars is given only the files that hold a row group to read, so it opens no others.
-            names = sorted({row_group.file for row_group in row_groups})
-            return (self._scan_bulk(partition, names, keep, columns) if names else None), choice
-        if missing:
-            logger.info(
-                "%s, %s, upgrade %s: %d of the %d listed buildings have no per-building file and are left out",
-                *(file_type, partition.state, partition.upgrade, missing, len(expected)),
-            )
-        # The files are read by name, so the ones of other buildings are never opened.
-        names = sorted(files, key=lambda name: file_of[name])
-        return (self._scan_per_building(partition, names).filter(keep_ids) if names else None), choice
+            frames, also_read = self._listed_from_bulk(partition, row_groups, keep, present, columns)
+        else:
+            if missing:
+                logger.info(
+                    "%s, %s, upgrade %s: %d of the %d listed buildings have no per-building file and are left out",
+                    *(file_type, partition.state, partition.upgrade, missing, len(expected)),
+                )
+            frames, also_read = self._listed_from_files(partition, ids, present, stored, by_puma, columns)
+        if also_read:
+            choice = replace(choice, reason=f"{choice.reason} {also_read}")
+        return _as_one(frames), choice
+
+    def _listed_from_bulk(
+        self,
+        partition: _Partition,
+        row_groups: Sequence[RowGroup],
+        keep: pl.Expr,
+        with_a_file: set[int],
+        columns: Sequence[str] | None,
+    ) -> tuple[list[pl.LazyFrame], str]:
+        """Scan the bulk layout for the listed buildings, and per-building files for the ones it doesn't hold.
+
+        Args:
+            row_groups: The row groups the read downloads.
+            keep: The filter that keeps the listed buildings.
+            with_a_file: The listed buildings that have a per-building file. Empty when a
+                layout was asked for, because the files are then not looked for.
+
+        Returns the frames to read, and a sentence about the buildings read from their files, if any.
+        """
+        frames = []
+        # Polars is given only the files that hold a row group to read, so it opens no others.
+        names = sorted({row_group.file for row_group in row_groups})
+        if names:
+            frames.append(self._scan_bulk(partition, names, keep, columns))
+        if not with_a_file:
+            return frames, ""
+        # Every listed building the bulk layout holds is in the row groups the read downloads,
+        # so their `bldg_id` column says which listed buildings it doesn't hold.
+        only_files = sorted(with_a_file - self._buildings_in_bulk(partition, row_groups))
+        if not only_files:
+            return frames, ""
+        frames.append(self._scan_files_of(partition, only_files))
+        return frames, f"{len(only_files):,} of them are only stored as per-building files, and are read from those."
+
+    def _listed_from_files(
+        self,
+        partition: _Partition,
+        bldg_ids: Sequence[int],
+        with_a_file: set[int],
+        stored: Sequence[RowGroup],
+        by_puma: bool,
+        columns: Sequence[str] | None,
+    ) -> tuple[list[pl.LazyFrame], str]:
+        """Scan the per-building files of the listed buildings, and the bulk layout for the ones that have none.
+
+        Args:
+            stored: The row groups of the bulk layout. Empty when it isn't stored, or when
+                per-building files were asked for.
+            by_puma: Whether the bulk layout stores buildings by the PUMA of bsf's building list.
+
+        Returns the frames to read, and a sentence about the buildings read from the bulk layout, if any.
+        """
+        frames = []
+        if with_a_file:
+            # The files are read by name, so the ones of other buildings are never opened.
+            frames.append(self._scan_files_of(partition, sorted(with_a_file)))
+        without_a_file = [bldg_id for bldg_id in bldg_ids if bldg_id not in with_a_file]
+        if not stored or not without_a_file:
+            return frames, ""
+        ids_by_puma: dict[str, list[int]] = {}
+        other_ids = without_a_file
+        if by_puma:
+            ids_by_puma, other_ids = split_by_puma(without_a_file, partition.state, self._building_list)
+        row_groups = row_groups_to_read(stored, ids_by_puma, other_ids, by_puma)
+        only_bulk = set(without_a_file) & self._buildings_in_bulk(partition, row_groups)
+        if not only_bulk:
+            return frames, ""
+        names = sorted({row_group.file for row_group in row_groups})
+        frames.append(self._scan_bulk(partition, names, building_filter(ids_by_puma, other_ids, by_puma), columns))
+        return frames, (
+            f"{len(only_bulk):,} other listed buildings have no per-building file, and are read from the bulk layout."
+        )
 
     def _choose(
         self,
@@ -703,6 +793,11 @@ class _LoadCurves:
         # The same columns whichever layout is read: the two the bulk layout adds are left out unless asked for.
         return frame.drop([c for c in BULK_ONLY_COLUMNS if columns is None or c not in columns], strict=False)
 
+    def _scan_files_of(self, partition: _Partition, bldg_ids: Sequence[int]) -> pl.LazyFrame:
+        """Scan the per-building files of these buildings, which all have one."""
+        names = [_per_building_name(bldg_id, partition.upgrade) for bldg_id in bldg_ids]
+        return self._scan_per_building(partition, names).filter(pl.col("bldg_id").is_in(list(bldg_ids)))
+
     def _scan_per_building(self, partition: _Partition, names: Sequence[str] | None) -> pl.LazyFrame:
         """Scan the named per-building files, or all of them."""
         assert partition.per_building is not None  # noqa: S101
@@ -910,6 +1005,10 @@ class BuildStockRead:
         the listed buildings: see "How the reader chooses a layout" in the usage guide.
         The rows and columns are the same either way. The order of the rows is not.
 
+        A building stored in either layout is returned. The two layouts are meant to hold
+        the same buildings; where one lacks a building, it is read from the other. To see
+        which buildings are stored, and in which layout, call `stored_buildings`.
+
         Args:
             file_type: The file type to read, such as "metadata" or "load_curve_hourly".
             upgrades: The upgrade or upgrades to read. If None, every upgrade found on disk.
@@ -924,7 +1023,9 @@ class BuildStockRead:
                 either reads the bulk layout.
             layout: "auto" reads the layout estimated to be faster. "bulk" or "per_building"
                 reads that layout, and raises LayoutNotFoundError where it isn't stored.
-                Only load curves have layouts.
+                A building that is only stored in the other layout is then left out, and
+                so it is when `in.puma` or `bsf_version` is asked for. Only load curves
+                have layouts.
         """
         if layout not in ("auto", "bulk", "per_building"):
             msg = f'layout must be "auto", "bulk" or "per_building", got {layout!r}'

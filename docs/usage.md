@@ -505,6 +505,7 @@ Reading through `BuildStockRead` matters because where and how the files are sto
 
 - **Load curves have two layouts.** A folder can hold one file per building, the bulk layout, or both. `BuildStockRead` finds both and reads the one that is faster for the buildings you ask for: see [Reading either layout](#reading-either-layout). Code that opens `load_curve_hourly/state=NY/upgrade=00/*.parquet` itself sees only one of them, and finds no files in a folder that is stored in the bulk layout only.
 - **The same rows and columns come back whichever layout is read**, with `state` and `upgrade` added as columns.
+- **A building stored in either layout is returned.** Where the two layouts hold different buildings, each building is read from a layout that holds it: see [When the layouts hold different buildings](#when-the-layouts-hold-different-buildings).
 - **Buildings that could not be downloaded are warned about.** A read that covers them says how many are missing: see [Missing buildings when reading](#missing-buildings-when-reading).
 - **Upgrades are checked.** Asking for an upgrade that the release doesn't have, or that isn't downloaded for every state you named, raises an error that names the upgrade and lists the ones that are there.
 - **Metadata of upgrade 0 has fewer columns than the other upgrades.** `read_metadata` puts them in one table and leaves the missing values empty.
@@ -674,7 +675,7 @@ Which layout is read is decided for each state and upgrade:
 | Bulk layout only | Bulk layout | Bulk layout, and a [warning](#when-per-building-files-are-missing) if per-building files would be much faster |
 | Both | Bulk layout | Whichever has the lower estimate |
 
-An upgrade counts as available when either layout holds it.
+An upgrade counts as available when either layout holds it, and so does a building.
 
 Give the columns you need as `columns=`, not with `.select()` afterwards. The estimate counts the columns given there, and counts every column when there are none, which makes the bulk layout look far more expensive than it is.
 
@@ -758,6 +759,26 @@ or download them from NREL again to a folder on your disk, and copy them to the 
 
 Nothing is downloaded or converted for you. A list of buildings can also be given to `bsf convert` as a CSV or Parquet file with a `bldg_id` column. The two thresholds keep the warning for reads where it pays: half the time rules out near ties, where the estimate isn't precise enough to tell, and 30 seconds rules out short reads, where converting would take longer than it saves.
 
+#### When the layouts hold different buildings
+
+The two layouts of a state and upgrade are meant to hold the same buildings. They stop doing so when buildings are downloaded after a conversion, because a download writes per-building files and leaves the bulk folder as it was, or when files of one layout are deleted.
+
+A read still returns every building that either layout holds. It reads the layout from the table above, and takes the buildings that layout doesn't hold from the other one:
+
+- **The bulk layout is read, and a building only has a per-building file:** its rows are read from that file.
+- **Per-building files are read, and a listed building only is in the bulk layout:** its rows are read from the bulk layout.
+
+`last_layout_choices` and the log say when this happened, for example "1 of them are only stored as per-building files, and are read from those."
+
+To find out, the reader looks at the `bldg_id` column of the row groups it is about to download, which adds about one small request per row group. A read with no building list looks at the whole bulk folder and lists the folder of per-building files. This only happens where both layouts are stored, and what the reader learns about a bulk folder it keeps for its later reads.
+
+There are two exceptions, where a building that is only stored in the other layout is left out:
+
+- **A layout was asked for.** `layout="bulk"` or `layout="per_building"` reads that layout only.
+- **`in.puma` or `bsf_version` was asked for.** These columns are only in the bulk layout, so only the bulk layout is read.
+
+To make both layouts hold every building again, run `bsf convert <data folder> <release> --to both`.
+
 ### Which buildings are stored
 
 `stored_buildings` lists the buildings that have load curves stored, without reading the load curves. Use it to check a folder before a long read, for example whether every building of your list has a load curve at the upgrade you need:
@@ -787,7 +808,7 @@ It returns a Polars `DataFrame` with one row for each state, upgrade and buildin
 | `per_building` | Whether the building has a per-building file, by the name `bsf` gives it (`<building ID>-<upgrade>.parquet`) |
 | `bulk` | Whether the bulk layout has rows for the building |
 
-The arguments work as they do for a read: `upgrades` and `building_ids` narrow the list, the reader's `states` and `sample_n` apply, and an upgrade that isn't stored raises an error. It covers the load curve types that have layouts: 15-minute, hourly, daily and monthly.
+A building with a row is one that a read returns, with the two exceptions [above](#when-the-layouts-hold-different-buildings). The arguments work as they do for a read: `upgrades` and `building_ids` narrow the list, the reader's `states` and `sample_n` apply, and an upgrade that isn't stored raises an error. It covers the load curve types that have layouts: 15-minute, hourly, daily and monthly.
 
 To list the buildings of your list that are missing at an upgrade:
 

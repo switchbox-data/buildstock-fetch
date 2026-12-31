@@ -835,6 +835,120 @@ def test_stored_buildings_in_s3(s3: Any, bucket: str, differing: Path) -> None:
     assert in_s3.equals(on_disk)
 
 
+# --- Layouts that hold different buildings ---
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["a list", "no list"])
+@pytest.mark.parametrize("settings", [ONLY_REQUESTS_COUNT, ONLY_BYTES_COUNT], ids=["slow requests", "slow bytes"])
+def test_building_downloaded_after_the_conversion_is_read_with_the_bulk_layout(
+    both: Path, bldg_ids: list[int], late: int, settings: dict[str, float], listed: bool
+) -> None:
+    """The bulk layout is read and doesn't hold the building, so its rows come from its file."""
+    building_frame(late).write_parquet(both / RELEASE / PER_BUILDING / f"{late}-0.parquet")
+    bsr = reader(both, **settings)
+    ids = [*bldg_ids, late]
+
+    frame = bsr.read_load_curve_hourly("0", ids if listed else None).collect()
+
+    (choice,) = bsr.last_layout_choices
+    assert choice.layout == "bulk"
+    assert choice.reason.endswith("only stored as per-building files, and are read from those.")
+    assert sorted(frame["bldg_id"].unique().to_list()) == ids
+    assert frame.height == len(ids) * ROWS
+    assert frame.filter(pl.col("bldg_id") == late).drop("state", "upgrade").equals(building_frame(late))
+    assert frame.schema == bsr.read_load_curve_hourly("0", layout="bulk").collect_schema()
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["a list", "no list"])
+def test_buildings_are_read_from_whichever_layout_holds_them(
+    differing: Path, bldg_ids: list[int], late: int, listed: bool
+) -> None:
+    bsr = reader(differing)
+    ids = [*bldg_ids, late]
+
+    frame = bsr.read_load_curve_hourly("0", ids if listed else None, ["bldg_id", ELECTRICITY]).collect()
+
+    assert frame.columns == ["bldg_id", ELECTRICITY]
+    assert sorted(frame["bldg_id"].unique().to_list()) == ids
+    assert frame.height == len(ids) * ROWS
+    stored = bsr.stored_buildings("load_curve_hourly", "0")
+    assert stored["bldg_id"].to_list() == ids
+
+
+def test_buildings_are_read_from_whichever_layout_holds_them_in_s3(
+    s3: Any, bucket: str, differing: Path, bldg_ids: list[int], late: int
+) -> None:
+    bsr = BuildStockRead(upload(s3, bucket, differing), RELEASE, states=STATE, **ONLY_REQUESTS_COUNT)  # type: ignore[arg-type]
+    ids = [*bldg_ids, late]
+
+    for listed in (ids, None):
+        frame = bsr.read_load_curve_hourly("0", listed, ["bldg_id", ELECTRICITY]).collect()
+        assert sorted(frame["bldg_id"].unique().to_list()) == ids
+        assert frame.height == len(ids) * ROWS
+
+
+def test_listed_building_without_a_file_is_read_from_the_bulk_layout_when_files_are_read(
+    tmp_path: Path, bldg_ids: list[int], ri_pumas: dict[int, str | None]
+) -> None:
+    """Per-building files are read when every listed building of the state has one. A listed
+    building that bsf's building list doesn't put in the state can still be in the bulk layout."""
+    unknown = 10**9
+    write_per_building(tmp_path / RELEASE, bldg_ids[:10])
+    write_bulk_load_curves(
+        tmp_path / RELEASE / BULK,
+        [BulkBuilding(bldg_id, ri_pumas.get(bldg_id)) for bldg_id in [*bldg_ids[:10], unknown]],
+        lambda ids: pl.concat([building_frame(bldg_id) for bldg_id in ids]),
+        ROWS,
+        **SMALL_SIZES,
+    )
+    bsr = reader(tmp_path, **ONLY_BYTES_COUNT)
+
+    frame = bsr.read_load_curve_hourly("0", [bldg_ids[1], unknown]).collect()
+
+    (choice,) = bsr.last_layout_choices
+    assert choice.layout == "per_building"
+    assert choice.reason.endswith(
+        "1 other listed buildings have no per-building file, and are read from the bulk layout."
+    )
+    assert sorted(frame["bldg_id"].unique().to_list()) == [bldg_ids[1], unknown]
+    assert frame.height == 2 * ROWS
+
+
+def test_asking_for_a_layout_reads_the_buildings_of_that_layout_only(
+    differing: Path, bldg_ids: list[int], late: int
+) -> None:
+    bsr = reader(differing)
+    ids = [*bldg_ids, late]
+    in_bulk, with_a_file = bldg_ids, sorted(set(ids) - {bldg_ids[4]})
+
+    for listed in (ids, None):
+        bulk = bsr.read_load_curve_hourly("0", listed, layout="bulk").collect()
+        per_building = bsr.read_load_curve_hourly("0", listed, layout="per_building").collect()
+        with_puma = bsr.read_load_curve_hourly("0", listed, ["bldg_id", "in.puma"]).collect()
+        assert sorted(bulk["bldg_id"].unique().to_list()) == in_bulk
+        assert sorted(per_building["bldg_id"].unique().to_list()) == with_a_file
+        # in.puma is only in the bulk layout, so asking for it reads the bulk layout.
+        assert sorted(with_puma["bldg_id"].unique().to_list()) == in_bulk
+
+
+def test_only_the_row_groups_that_are_read_are_looked_at_for_the_listed_buildings(
+    both: Path, bldg_ids: list[int], ri_pumas: dict[int, str | None]
+) -> None:
+    """Finding out which listed buildings the bulk layout holds must not cost a read of the whole folder."""
+    row_groups = sum(pq.read_metadata(path).num_row_groups for path in (both / RELEASE / BULK).glob("*.parquet"))
+    from_bulk = reader(both, **ONLY_REQUESTS_COUNT)
+    from_files = reader(both, **ONLY_BYTES_COUNT)
+
+    from_bulk.read_load_curve_hourly("0", one_puma(bldg_ids, ri_pumas))
+    from_files.read_load_curve_hourly("0", bldg_ids[:1])
+
+    assert [choice.layout for choice in from_bulk.last_layout_choices] == ["bulk"]
+    assert 0 < len(from_bulk._load_curves._bulk_ids[BULK.as_posix()]) < row_groups
+    # Every listed building has a file, so the bulk layout isn't looked at.
+    assert [choice.layout for choice in from_files.last_layout_choices] == ["per_building"]
+    assert not from_files._load_curves._bulk_ids.get(BULK.as_posix())
+
+
 # --- Mixed upgrade scenarios, which read through BuildStockRead ---
 
 
