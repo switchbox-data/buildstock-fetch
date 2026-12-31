@@ -5,6 +5,9 @@ at baseline (upgrade 0) and at upgrade 2. A building's values differ between the
 upgrades, so a test can tell which upgrade a row was read from. The tests need no network:
 the S3 ones run against the fake S3 server of conftest.py.
 
+Before a read, the scenario checks that every one of its states has baseline and the
+upgrade stored. The tests of that check use a second state, Connecticut.
+
 The second half of the file is about buildings that have a load curve at baseline and none
 at the upgrade: they are left out of the scenario before upgrades are assigned.
 
@@ -28,7 +31,6 @@ from buildstock_fetch.mixed_upgrade import (
     NoCompleteBuildingsError,
     ScenarioDataNotFoundError,
 )
-from buildstock_fetch.read import UpgradeNotFoundError
 from tests.test_bulk import (
     RELEASE,
     ROWS,
@@ -361,6 +363,136 @@ def test_two_upgrades_are_each_read_once(tmp_path: Path, bldg_ids: list[int], mo
         ("load_curve_hourly", "2", buildings_on(mus, UPGRADE, year=2)),
         ("load_curve_hourly", "0", buildings_on(mus, 0, year=0)),
     ]
+
+
+# --- Every state of the scenario has to have every upgrade stored ---
+
+
+def write_data_of_two_states(data_path: Path, bldg_ids: list[int], ct_bldg_ids: list[int]) -> Path:
+    """Metadata and per-building hourly load curves at both upgrades, for Rhode Island and Connecticut."""
+    write_data(data_path, bldg_ids, "per_building")
+    return write_data(data_path, ct_bldg_ids, "per_building", state=OTHER_STATE)
+
+
+@pytest.mark.parametrize("in_s3", [False, True], ids=["on-disk", "in-s3"])
+@pytest.mark.parametrize("stored", list(FOLDERS))
+def test_load_curve_read_names_the_state_that_lacks_the_upgrade(
+    stored: Stored,
+    in_s3: bool,
+    tmp_path: Path,
+    bldg_ids: list[int],
+    ct_bldg_ids: list[int],
+    request: pytest.FixtureRequest,
+) -> None:
+    """Rhode Island has the upgrade's load curves and Connecticut doesn't, in whichever layout they are stored.
+
+    bsf 1.7.1 counted an upgrade as stored when any state had it. The check passed, and
+    the read then failed with an UpgradeNotFoundError that named no state.
+    """
+    data_path: Path | str = write_data_of_two_states(tmp_path / "data", bldg_ids, ct_bldg_ids)
+    release_dir = tmp_path / "data" / RELEASE
+    shutil.rmtree(release_dir / "load_curve_hourly" / f"state={OTHER_STATE}" / f"upgrade={UPGRADE:02d}")
+    if stored != "per_building":
+        convert_load_curves(tmp_path / "data", RELEASE, "bulk", **SMALL_SIZES)
+    if stored == "bulk":
+        shutil.rmtree(release_dir / "load_curve_hourly")
+    if in_s3:
+        data_path = upload(request.getfixturevalue("s3"), request.getfixturevalue("bucket"), tmp_path / "data")
+    mus = scenario(data_path, states=[STATE, OTHER_STATE])
+
+    with pytest.raises(ScenarioDataNotFoundError) as raised:
+        mus.read_load_curve_hourly()
+
+    assert raised.value.file_type == "load_curve_hourly"
+    assert raised.value.missing_upgrades == {"2"}
+    assert raised.value.states_without == {"2": [OTHER_STATE]}
+    assert str(raised.value) == (
+        "Missing load_curve_hourly data for upgrades: ['2']. States without it: upgrade 2: CT. "
+        "Please download the required upgrades using bsf."
+    )
+    # The metadata is stored for both states, so it is still read, with every building in every year.
+    everything = set(bldg_ids + ct_bldg_ids)
+    assert buildings_by_year(mus.read_metadata().collect()) == dict.fromkeys(range(3), everything)
+    # Each state alone: Rhode Island reads, and Connecticut lacks the upgrade.
+    assert scenario(data_path).read_load_curve_hourly().select("bldg_id").collect().height == 3 * BUILDINGS * ROWS
+    with pytest.raises(ScenarioDataNotFoundError, match="upgrade 2: CT"):
+        scenario(data_path, states=OTHER_STATE).read_load_curve_hourly()
+
+
+@pytest.mark.parametrize("in_s3", [False, True], ids=["on-disk", "in-s3"])
+def test_metadata_read_names_the_state_that_lacks_the_upgrade(
+    in_s3: bool, tmp_path: Path, bldg_ids: list[int], ct_bldg_ids: list[int], request: pytest.FixtureRequest
+) -> None:
+    """Connecticut has no metadata at the upgrade.
+
+    bsf 1.7.1 read the metadata without an error. The Connecticut buildings then had no
+    rows in the years they were on the upgrade: 27, 24 and 20 of the 30 buildings were read.
+    """
+    data_path: Path | str = write_data_of_two_states(tmp_path / "data", bldg_ids, ct_bldg_ids)
+    shutil.rmtree(tmp_path / "data" / RELEASE / "metadata" / f"state={OTHER_STATE}" / f"upgrade={UPGRADE:02d}")
+    if in_s3:
+        data_path = upload(request.getfixturevalue("s3"), request.getfixturevalue("bucket"), tmp_path / "data")
+    mus = scenario(data_path, states=[STATE, OTHER_STATE])
+
+    with pytest.raises(ScenarioDataNotFoundError) as raised:
+        mus.read_metadata()
+
+    assert raised.value.states_without == {"2": [OTHER_STATE]}
+    assert "Missing metadata data for upgrades: ['2']. States without it: upgrade 2: CT." in str(raised.value)
+    with pytest.raises(ScenarioDataNotFoundError, match="upgrade 2: CT"):
+        mus.export_scenario_to_cairo(tmp_path / "scenario.csv")
+    assert not (tmp_path / "scenario.csv").exists()
+    # Rhode Island alone has everything.
+    alone = scenario(data_path).read_metadata().collect()
+    assert buildings_by_year(alone) == {year: set(bldg_ids) for year in range(3)}
+
+
+def test_metadata_of_the_other_version_does_not_count(tmp_path: Path, bldg_ids: list[int]) -> None:
+    """The scenario reads `metadata.parquet`, so an upgrade that only has `metadata-sb.parquet` is missing."""
+    data_path = write_data(tmp_path / "data", bldg_ids, "per_building")
+    folder = data_path / RELEASE / "metadata" / f"state={STATE}" / f"upgrade={UPGRADE:02d}"
+    (folder / "metadata.parquet").rename(folder / "metadata-sb.parquet")
+
+    with pytest.raises(ScenarioDataNotFoundError, match="upgrade 2: RI"):
+        scenario(data_path).read_metadata()
+
+
+def test_state_with_buildings_and_no_load_curves_lacks_every_upgrade(
+    tmp_path: Path, bldg_ids: list[int], ct_bldg_ids: list[int], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Connecticut has metadata, so it has buildings in the scenario, and no hourly load curves at all."""
+    data_path = write_data_of_two_states(tmp_path / "data", bldg_ids, ct_bldg_ids)
+    shutil.rmtree(data_path / RELEASE / "load_curve_hourly" / f"state={OTHER_STATE}")
+    mus = scenario(data_path, states=[STATE, OTHER_STATE])
+
+    with caplog.at_level(logging.WARNING, logger="buildstock_fetch"):
+        with pytest.raises(ScenarioDataNotFoundError) as raised:
+            mus.read_load_curve_hourly()
+        metadata = mus.read_metadata().collect()
+
+    assert raised.value.missing_upgrades == {"0", "2"}
+    assert raised.value.states_without == {"0": [OTHER_STATE], "2": [OTHER_STATE]}
+    assert "States without it: upgrade 0: CT; upgrade 2: CT." in str(raised.value)
+    # No building is left out for load curves that can't be read for the scenario.
+    assert mus.incomplete_buildings().is_empty()
+    assert buildings_by_year(metadata) == {year: set(bldg_ids + ct_bldg_ids) for year in range(3)}
+    assert not logged(caplog)
+
+
+def test_missing_data_error_lists_at_most_ten_states() -> None:
+    states = ["AL", "AR", "AZ", "CA", "CO", "CT", "DE", "FL", "GA", "IA", "ID", "IL"]
+
+    many = ScenarioDataNotFoundError("metadata", {"2"}, {"2": reversed(states)})  # type: ignore[dict-item]
+    unnamed = ScenarioDataNotFoundError("metadata", {"2", "0"})
+
+    assert str(many) == (
+        "Missing metadata data for upgrades: ['2']. "
+        "States without it: upgrade 2: AL, AR, AZ, CA, CO, CT, DE, FL, GA, IA and 2 more. "
+        "Please download the required upgrades using bsf."
+    )
+    assert str(unnamed) == (
+        "Missing metadata data for upgrades: ['0', '2']. Please download the required upgrades using bsf."
+    )
 
 
 # --- Buildings with a load curve at baseline and none at the upgrade ---
@@ -717,7 +849,7 @@ def test_no_building_is_left_out_for_an_upgrade_that_only_some_states_have_load_
     assert mus.incomplete_buildings().rows() == [(STATE, no_baseline, [0])]
     assert buildings_by_year(metadata) == dict.fromkeys(range(3), set(bldg_ids + ct_bldg_ids) - {no_baseline})
     assert len(logged(caplog)) == 1
-    with pytest.raises(UpgradeNotFoundError, match="Upgrade 2 is not found on disk"):
+    with pytest.raises(ScenarioDataNotFoundError, match="upgrade 2: CT"):
         mus.read_load_curve_hourly()
 
 

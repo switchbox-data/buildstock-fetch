@@ -8,7 +8,7 @@ upgrades over time.
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
 from functools import cached_property
 from pathlib import Path
 from random import Random
@@ -17,13 +17,11 @@ import polars as pl
 from cloudpathlib import S3Path
 from typing_extensions import final, override
 
-from buildstock_fetch.bulk import BULK_FOLDER_SUFFIX, LOAD_CURVE_FILE_TYPES
+from buildstock_fetch.bulk import LOAD_CURVE_FILE_TYPES
 from buildstock_fetch.explore import DownloadedData, filter_downloads
 from buildstock_fetch.read import (
     BuildStockRead,
     DataNotFoundError,
-    NoUpgradesFoundError,
-    UpgradeNotFoundError,
     _bldg_ids_in_metadata,
     _metadata_filename,
 )
@@ -57,21 +55,45 @@ def _resolve_path(path: Path | S3Path | str) -> Path | S3Path:
     return Path(cast(str, path))
 
 
+def _listed_states(states: Sequence[str], at_most: int = 10) -> str:
+    """The states separated by commas, cut short when there are many."""
+    if len(states) <= at_most:
+        return ", ".join(states)
+    return f"{', '.join(states[:at_most])} and {len(states) - at_most} more"
+
+
 @final
 class ScenarioDataNotFoundError(DataNotFoundError):
     """Raised when data for scenario upgrades is not found on disk."""
 
-    def __init__(self, file_type: FileType, missing_upgrades: Collection[UpgradeID]) -> None:
+    def __init__(
+        self,
+        file_type: FileType,
+        missing_upgrades: Collection[UpgradeID],
+        states_without: Mapping[UpgradeID, Collection[str]] | None = None,
+    ) -> None:
+        """
+        Args:
+            file_type: The file type that was to be read.
+            missing_upgrades: The upgrades that at least one state of the scenario lacks.
+            states_without: For each of those upgrades, the states that lack it, if known.
+        """
         self.file_type = file_type
         self.missing_upgrades = missing_upgrades
+        self.states_without = {upgrade: sorted(states) for upgrade, states in (states_without or {}).items()}
         super().__init__()
 
     @override
     def __str__(self) -> str:
-        return (
-            f"Missing {self.file_type} data for upgrades: {sorted(self.missing_upgrades, key=int)}. "
-            f"Please download the required upgrades using bsf."
-        )
+        message = f"Missing {self.file_type} data for upgrades: {sorted(self.missing_upgrades, key=int)}. "
+        where = [
+            f"upgrade {upgrade}: {_listed_states(states)}"
+            for upgrade, states in sorted(self.states_without.items(), key=lambda item: int(item[0]))
+            if states
+        ]
+        if where:
+            message += f"States without it: {'; '.join(where)}. "
+        return message + "Please download the required upgrades using bsf."
 
 
 @final
@@ -327,6 +349,39 @@ class MixedUpgradeScenario:
             self._stored_cache[file_type] = self.baseline_reader.stored_buildings(file_type, upgrades=upgrades)
         return self._stored_cache[file_type]
 
+    def _stored_upgrades(self, file_type: FileType) -> dict[str, set[int]]:
+        """The upgrades the reader finds stored for each state that has any, for one file type.
+
+        Asked again each time: files can be downloaded between two reads of a scenario.
+        """
+        upgrades_of: dict[str, set[int]] = {}
+        for state, upgrade in self.baseline_reader.stored_upgrades(file_type).iter_rows():
+            upgrades_of.setdefault(state, set()).add(upgrade)
+        return upgrades_of
+
+    def _states_without(self, file_type: FileType, upgrades_of: dict[str, set[int]]) -> dict[int, list[str]]:
+        """For each needed upgrade that isn't stored for every state of the scenario, the states that lack it.
+
+        The states of the scenario are the ones that have files of this type, and for load
+        curves also the ones that have a building of the scenario: a state with buildings
+        and no load curves lacks every upgrade. (A building of the scenario is always in a
+        state that has metadata.) When nothing is stored at all, every needed upgrade is
+        returned with the states the scenario was given.
+
+        Args:
+            upgrades_of: What `_stored_upgrades` returned for this file type.
+        """
+        states = set(upgrades_of)
+        if upgrades_of and file_type != "metadata":
+            states |= set(self._pool["state"].unique())
+        if not states:
+            return dict.fromkeys(self._needed_upgrades(), sorted(self.states or []))
+        without = {
+            uid: sorted(state for state in states if uid not in upgrades_of.get(state, ()))
+            for uid in self._needed_upgrades()
+        }
+        return {uid: lacking for uid, lacking in without.items() if lacking}
+
     def _stored_where_judged(self, file_type: FileType) -> pl.DataFrame:
         """The buildings stored at the needed upgrades that buildings can be judged against.
 
@@ -335,21 +390,22 @@ class MixedUpgradeScenario:
         type raises an error then, so judging buildings against such an upgrade would only
         take them out of the reads that still work, such as the metadata.
         """
-        needed = [str(uid) for uid in self._needed_upgrades()]
-        # An upgrade the release doesn't have is reported when its data is read, as before.
-        in_release = [uid for uid in needed if normalize_upgrade_id(uid) in self.release.upgrades]
-        try:
-            if in_release == needed:
-                stored = self._stored_at_needed_upgrades(file_type)
-            else:
-                stored = self.baseline_reader.stored_buildings(file_type, upgrades=in_release)
-        except NoUpgradesFoundError:
+        upgrades_of = self._stored_upgrades(file_type)
+        if not upgrades_of:
+            # Nothing is stored. The baseline metadata isn't read for this.
             return pl.DataFrame(schema=_STORED_SCHEMA)
-        except UpgradeNotFoundError as error:
-            in_every_state = [uid for uid in in_release if normalize_upgrade_id(uid) in error.available_upgrades]
-            if not in_every_state:
-                return pl.DataFrame(schema=_STORED_SCHEMA)
-            stored = self.baseline_reader.stored_buildings(file_type, upgrades=in_every_state)
+        without = self._states_without(file_type, upgrades_of)
+        needed = self._needed_upgrades()
+        # An upgrade the release doesn't have is reported when its data is read, as before.
+        judged = [
+            str(uid) for uid in needed if uid not in without and normalize_upgrade_id(str(uid)) in self.release.upgrades
+        ]
+        if not judged:
+            return pl.DataFrame(schema=_STORED_SCHEMA)
+        if len(judged) == len(needed):
+            stored = self._stored_at_needed_upgrades(file_type)
+        else:
+            stored = self.baseline_reader.stored_buildings(file_type, upgrades=judged)
         return stored.select(list(_STORED_SCHEMA))
 
     @cached_property
@@ -649,57 +705,22 @@ class MixedUpgradeScenario:
 
         return years
 
-    def _scan_available_upgrades(self, file_type: FileType) -> frozenset[UpgradeID]:
-        """Scan parquet directories to discover available upgrades for a file type.
-
-        Uses directory structure scanning rather than file system traversal for performance.
-
-        Args:
-            file_type: Type of data to check (e.g., 'load_curve_hourly').
-
-        Returns:
-            Set of available upgrade IDs found in the directory structure.
-        """
-        available_upgrades = set()
-        for upgrade_dir in self._upgrade_dirs(file_type) + self._upgrade_dirs(file_type + BULK_FOLDER_SUFFIX):
-            upgrade_id = upgrade_dir.name.removeprefix("upgrade=")
-            available_upgrades.add(normalize_upgrade_id(upgrade_id))
-
-        return frozenset(available_upgrades)
-
-    def _upgrade_dirs(self, folder: str) -> list[Path | S3Path]:
-        """The `upgrade=` folders of the scenario's states under one folder of the release, if it exists."""
-        base_path = self.data_path / self.release.key / folder
-        if not base_path.exists():
-            return []
-        return [
-            upgrade_dir
-            for state_dir in base_path.iterdir()
-            if self.states is None or state_dir.name.removeprefix("state=") in self.states
-            for upgrade_dir in state_dir.iterdir()
-        ]
-
     def _validate_data_availability(self, file_type: FileType) -> None:
-        """Validate that all required upgrade data exists on disk.
+        """Validate that baseline and every upgrade of the scenario is stored for every state of the scenario.
+
+        `BuildStockRead.stored_upgrades` is asked which upgrades each state has, so for load
+        curves an upgrade counts when either layout holds it.
 
         Args:
             file_type: Type of data to check (e.g., 'metadata', 'load_curve_15min').
 
         Raises:
-            ScenarioDataNotFoundError: If data for any scenario upgrade is missing.
+            ScenarioDataNotFoundError: If a state lacks the data of baseline or of a scenario upgrade.
         """
-        required_upgrades = {normalize_upgrade_id(str(uid)) for uid in self._upgrade_ids} | {normalize_upgrade_id("0")}
-
-        if file_type == "metadata":
-            # Use file system discovery for metadata
-            missing_upgrades = required_upgrades - self.downloaded_metadata.upgrades()
-        else:
-            # Use parquet directory scanning for load curves
-            available_upgrades = self._scan_available_upgrades(file_type)
-            missing_upgrades = required_upgrades - available_upgrades
-
-        if missing_upgrades:
-            raise ScenarioDataNotFoundError(file_type, missing_upgrades)
+        without = self._states_without(file_type, self._stored_upgrades(file_type))
+        if without:
+            states_without = {normalize_upgrade_id(str(uid)): states for uid, states in without.items()}
+            raise ScenarioDataNotFoundError(file_type, set(states_without), states_without)
 
     def _available_bldg_ids_by_upgrade(self, file_type: FileType) -> dict[int, frozenset[int]]:
         """The buildings that have load curves of this type stored, for each upgrade the scenario uses.

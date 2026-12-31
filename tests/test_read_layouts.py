@@ -835,6 +835,69 @@ def test_stored_buildings_in_s3(s3: Any, bucket: str, differing: Path) -> None:
     assert in_s3.equals(on_disk)
 
 
+# --- Which upgrades each state has ---
+
+
+def test_stored_upgrades_of_each_state_in_either_layout(both: Path, bldg_ids: list[int], s3: Any, bucket: str) -> None:
+    """RI: upgrade 0 in both layouts, 1 as per-building files only, 2 in the bulk layout only. CT: upgrade 0."""
+    release_dir = both / RELEASE
+    write_per_building(release_dir, bldg_ids[:6], upgrade="01")
+    write_per_building(release_dir, bldg_ids[:4], upgrade="02")
+    convert_load_curves(both, RELEASE, "bulk", upgrades=["2"], **SMALL_SIZES)
+    shutil.rmtree(release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=02")
+    write_per_building(release_dir, sorted(puma_by_bldg_id(RELEASE, "CT"))[:3], state="CT")
+    # A folder left empty on disk holds no upgrade.
+    (release_dir / "load_curve_hourly" / "state=CT" / "upgrade=05").mkdir()
+    two_states = BuildStockRead(both, RELEASE, states=[STATE, "CT"])  # type: ignore[arg-type]
+
+    stored = two_states.stored_upgrades("load_curve_hourly")
+
+    assert stored.schema == {"state": pl.String, "upgrade": pl.Int64}
+    assert stored.rows() == [("CT", 0), (STATE, 0), (STATE, 1), (STATE, 2)]
+    assert reader(both).stored_upgrades("load_curve_hourly").rows() == [(STATE, 0), (STATE, 1), (STATE, 2)]
+    # A read needs an upgrade in every state, so only upgrade 0 can be read for the two states.
+    assert two_states._available_upgrades("load_curve_hourly") == frozenset({"0"})
+    in_s3 = BuildStockRead(upload(s3, bucket, both), RELEASE, states=[STATE, "CT"])  # type: ignore[arg-type]
+    assert in_s3.stored_upgrades("load_curve_hourly").equals(stored)
+
+
+def test_stored_upgrades_of_metadata_are_those_of_the_version_the_reader_reads(tmp_path: Path) -> None:
+    release_dir = tmp_path / RELEASE
+    ri, ct = sorted(puma_by_bldg_id(RELEASE, STATE))[:3], sorted(puma_by_bldg_id(RELEASE, "CT"))[:3]
+    write_metadata(release_dir, ri)
+    write_metadata(release_dir, ri, upgrade="02")
+    write_metadata(release_dir, ri, upgrade="04", name="metadata-sb.parquet")
+    write_metadata(release_dir, ct, state="CT")
+
+    def stored(**options: Any) -> list[tuple[Any, ...]]:
+        return BuildStockRead(tmp_path, RELEASE, **options).stored_upgrades("metadata").rows()
+
+    assert stored() == [("CT", 0), (STATE, 0), (STATE, 2)]
+    assert stored(states="CT") == [("CT", 0)]
+    assert stored(metadata_variant="sb") == [(STATE, 4)]
+
+
+def test_stored_upgrades_of_a_file_type_with_one_layout_and_of_one_that_is_not_stored(tmp_path: Path) -> None:
+    release_dir = tmp_path / RELEASE
+    write_metadata(release_dir, sorted(puma_by_bldg_id(RELEASE, STATE))[:3])
+    for state, upgrade in ((STATE, "00"), (STATE, "02"), ("CT", "00")):
+        folder = release_dir / "load_curve_annual" / f"state={state}" / f"upgrade={upgrade}"
+        folder.mkdir(parents=True)
+        pl.DataFrame({"bldg_id": [1]}).write_parquet(folder / "annual.parquet")
+    bsr = BuildStockRead(tmp_path, RELEASE)
+
+    assert bsr.stored_upgrades("load_curve_annual").rows() == [("CT", 0), (STATE, 0), (STATE, 2)]
+    assert bsr._available_upgrades("load_curve_annual") == frozenset({"0"})
+    assert BuildStockRead(tmp_path, RELEASE, states=STATE).stored_upgrades("load_curve_annual").rows() == [
+        (STATE, 0),
+        (STATE, 2),
+    ]
+    for file_type in ("load_curve_hourly", "load_curve_15min"):
+        nothing = bsr.stored_upgrades(file_type)  # type: ignore[arg-type]
+        assert nothing.is_empty()
+        assert nothing.schema == {"state": pl.String, "upgrade": pl.Int64}
+
+
 # --- Layouts that hold different buildings ---
 
 

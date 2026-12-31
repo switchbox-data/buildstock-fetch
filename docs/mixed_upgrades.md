@@ -243,7 +243,13 @@ bsf \
   --sample 100
 ```
 
-If scenario data is missing, `MixedUpgradeScenario` will raise a `ScenarioDataNotFoundError` indicating which upgrades are missing.
+Before a read, `MixedUpgradeScenario` checks that baseline and every upgrade of the scenario is stored for every state of the scenario. If one is missing, it raises a `ScenarioDataNotFoundError` that names the upgrades and the states that lack them:
+
+```
+Missing load_curve_hourly data for upgrades: ['2']. States without it: upgrade 2: CT. Please download the required upgrades using bsf.
+```
+
+The check is made for the file type that is read, so a scenario can read its metadata while a state lacks load curves. A state that has buildings in the scenario and no load curves of the type at all lacks every upgrade. The error has the same information as attributes: `file_type`, `missing_upgrades` and `states_without`, which gives the states for each missing upgrade.
 
 Load curves can be stored one file per building, in the bulk layout, or both: see [Bulk layout for load curves](usage.md#bulk-layout-for-load-curves). The scenario reads either, and an upgrade or a building counts as stored when either layout holds it.
 
@@ -350,7 +356,7 @@ To check another type before reading it, pass it to `incomplete_buildings`, for 
 
 #### What a building is checked against
 
-A building is checked against the upgrades at which its state has at least one load curve of the type stored. If a state has no load curves of the type at an upgrade, no building is left out for that upgrade. Reading that load curve type raises an error then, and the metadata and the CAIRO export still work for every building. The same holds when the scenario covers several states and an upgrade is stored for only some of them.
+A building is checked against the upgrades at which its state has at least one load curve of the type stored. If a state has no load curves of the type at an upgrade, no building is left out for that upgrade. Reading that load curve type then raises a `ScenarioDataNotFoundError` that names the state, and the metadata and the CAIRO export still work for every building. The same holds when the scenario covers several states and an upgrade is stored for only some of them.
 
 With `sample_n`, only the sampled buildings are looked at.
 

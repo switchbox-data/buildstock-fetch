@@ -502,6 +502,7 @@ Every read returns a Polars `LazyFrame`, so nothing is read until you call `.col
 | `read_load_curve_annual` | Annual load curves |
 | `read_parquets` | Any of the above, with the file type given as an argument |
 | `stored_buildings` | No data: it lists [which buildings have load curves stored](#which-buildings-are-stored), and in which layout |
+| `stored_upgrades` | No data: it lists [which upgrades each state has stored](#which-upgrades-are-stored), for any file type |
 
 Reading through `BuildStockRead` matters because where and how the files are stored is `bsf`'s business, and it changes:
 
@@ -509,7 +510,7 @@ Reading through `BuildStockRead` matters because where and how the files are sto
 - **The same rows and columns come back whichever layout is read**, with `state` and `upgrade` added as columns.
 - **A building stored in either layout is returned.** Where the two layouts hold different buildings, each building is read from a layout that holds it: see [When the layouts hold different buildings](#when-the-layouts-hold-different-buildings).
 - **Buildings that could not be downloaded are warned about.** A read that covers them says how many are missing: see [Missing buildings when reading](#missing-buildings-when-reading).
-- **Upgrades are checked.** Asking for an upgrade that the release doesn't have, or that isn't downloaded for every state you named, raises an error that names the upgrade and lists the ones that are there.
+- **Upgrades are checked.** Asking for an upgrade that the release doesn't have, or that isn't downloaded for every state you named, raises an error that names the upgrade and lists the ones that are there. Metadata is the exception: an upgrade that only some states have metadata for is read for those states. See [Which upgrades are stored](#which-upgrades-are-stored).
 - **Metadata of upgrade 0 has fewer columns than the other upgrades.** `read_metadata` puts them in one table and leaves the missing values empty.
 - **The same code reads a folder on your disk and a folder in S3.**
 - **`sample_n` and `random` pick a sample of buildings once**, and every read of that reader returns those buildings.
@@ -780,6 +781,35 @@ There are two exceptions, where a building that is only stored in the other layo
 - **`in.puma` or `bsf_version` was asked for.** These columns are only in the bulk layout, so only the bulk layout is read.
 
 To make both layouts hold every building again, run `bsf convert <data folder> <release> --to both`.
+
+### Which upgrades are stored
+
+`stored_upgrades` lists the upgrades each state has stored for one file type. It lists folders and reads no file. Use it to check, state by state, that the upgrades you need are there before you read them:
+
+```python
+bsr = BuildStockRead("s3://my-bucket/data", "res_2024_amy2018_2", states=["RI", "CT"])
+bsr.stored_upgrades("load_curve_hourly")
+```
+
+```
+┌───────┬─────────┐
+│ state ┆ upgrade │
+╞═══════╪═════════╡
+│ CT    ┆ 0       │
+│ RI    ┆ 0       │
+│ RI    ┆ 2       │
+└───────┴─────────┘
+```
+
+It returns a Polars `DataFrame` with one row for each state and upgrade stored. A state with nothing stored has no row. It takes any file type:
+
+| File type | When a state has an upgrade |
+|-----------|-----------------------------|
+| 15-minute, hourly, daily and monthly load curves | Either layout holds it |
+| Metadata | The state has the metadata file this reader reads, `metadata.parquet` or `metadata-sb.parquet` |
+| Any other, such as annual load curves | The upgrade's folder is there |
+
+The check matters for a reader of several states, because what a read does with an upgrade that only some states have depends on the file type. A read of load curves raises `UpgradeNotFoundError`: here, hourly load curves at upgrade 2 can't be read for the two states together. A read of metadata returns the states that have the upgrade and leaves the others out, with no error.
 
 ### Which buildings are stored
 

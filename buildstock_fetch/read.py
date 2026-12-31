@@ -1121,6 +1121,30 @@ class BuildStockRead:
         listed = self._listed_buildings(building_ids)
         return stored if listed is None else stored.filter(pl.col("bldg_id").is_in(sorted(listed)))
 
+    def stored_upgrades(self, file_type: FileType) -> pl.DataFrame:
+        """The upgrades that have files of one type stored, for each state.
+
+        Use it to check, state by state, that the upgrades you need are stored before you
+        read them. A read of load curves raises an error for an upgrade that one of the
+        reader's states lacks. A read of metadata returns the states that have the
+        upgrade and leaves the others out.
+
+        Args:
+            file_type: Any file type, such as "metadata" or "load_curve_hourly".
+
+        Returns:
+            One row for each state and upgrade stored, sorted by those two columns, with
+            the columns `state` and `upgrade`, as `read_parquets` adds them. A state with
+            nothing stored has no row. Only the reader's `states` are looked at.
+
+        For the load curves that have two layouts, an upgrade counts when either layout
+        holds it. For metadata, it counts when the state has the metadata file that this
+        reader reads (see `metadata_variant`). Folders are listed and no file is read.
+        """
+        upgrades_of = self._upgrades_by_state(file_type)
+        rows = sorted((state, int(upgrade)) for state, upgrades in upgrades_of.items() for upgrade in upgrades)
+        return pl.DataFrame(rows, schema={"state": pl.String, "upgrade": pl.Int64}, orient="row")
+
     def _read_load_curves(
         self,
         file_type: FileType,
@@ -1261,32 +1285,57 @@ class BuildStockRead:
 
         return lf
 
+    def _upgrades_by_state(
+        self, file_type: FileType, partitions: Sequence[_Partition] | None = None
+    ) -> dict[str, set[UpgradeID]]:
+        """The upgrades stored for each state of the reader that has any. See `stored_upgrades`."""
+        upgrades_of: dict[str, set[UpgradeID]] = {}
+        if file_type == "metadata":
+            metadata_filename = _metadata_filename(self.metadata_variant)
+            for file in self.downloaded_metadata.filter(file_type=file_type, suffix=".parquet"):
+                if file.filename == metadata_filename:
+                    upgrades_of.setdefault(file.state, set()).add(file.upgrade)
+            return upgrades_of
+
+        if file_type in LOAD_CURVE_FILE_TYPES:
+            # A state has an upgrade when either layout holds it.
+            if partitions is None:
+                partitions = self._load_curves.partitions(file_type, self.states)
+            for partition in partitions:
+                upgrades_of.setdefault(partition.state, set()).add(partition.upgrade)
+            return upgrades_of
+
+        return self._upgrades_by_state_folder(file_type)
+
+    def _upgrades_by_state_folder(self, file_type: FileType) -> dict[str, set[UpgradeID]]:
+        """The `upgrade=` folders under each `state=` folder of a file type that has one layout."""
+        upgrades_of: dict[str, set[UpgradeID]] = {}
+        target_path = self.data_path / self.release.key / file_type
+        if not target_path.exists():
+            return upgrades_of
+        for state_path in target_path.iterdir():
+            state = state_path.name.removeprefix("state=")
+            if not state_path.name.startswith("state=") or (self.states is not None and state not in self.states):
+                continue
+            for upgrade_path in state_path.iterdir():
+                try:
+                    upgrade = normalize_upgrade_id(upgrade_path.name.removeprefix("upgrade="))
+                except ValueError:
+                    continue
+                upgrades_of.setdefault(state, set()).add(upgrade)
+        return upgrades_of
+
     def _available_upgrades(
         self, file_type: FileType, partitions: Sequence[_Partition] | None = None
     ) -> frozenset[UpgradeID]:
         if file_type == "metadata":
+            # For metadata, an upgrade is available when any state has it.
             return self.downloaded_metadata.filter(state=self.states, file_type=file_type).upgrades()
 
-        if file_type in LOAD_CURVE_FILE_TYPES:
-            # An upgrade is available in a state when either layout holds it. As below, only
-            # the upgrades available in every state are returned.
-            if partitions is None:
-                partitions = self._load_curves.partitions(file_type, self.states)
-            upgrades_of: dict[str, set[UpgradeID]] = {}
-            for partition in partitions:
-                upgrades_of.setdefault(partition.state, set()).add(partition.upgrade)
-            return frozenset(set.intersection(*upgrades_of.values())) if upgrades_of else frozenset()
-
-        state_upgrade_ids = []
-        target_path = self.data_path / self.release.key / file_type
-        if not target_path.exists():
-            raise NoUpgradesFoundError(self.release)
-        for state_path in target_path.iterdir():
-            # Note: This is a little weird if multiple states. Currently returns intersection,
-            # so only upgrades available in all states are returned.
-            if self.states is None or state_path.name.removeprefix("state=") in self.states:
-                state_upgrade_ids.append({u.name.removeprefix("upgrade=") for u in state_path.iterdir()})
-        return frozenset(normalize_upgrade_id(_) for _ in set.intersection(*state_upgrade_ids))
+        # Note: This is a little weird if multiple states. Only the upgrades available in
+        # every state that has files of this type are returned.
+        upgrades_of = self._upgrades_by_state(file_type, partitions)
+        return frozenset(set.intersection(*upgrades_of.values())) if upgrades_of else frozenset()
 
     def _validate_upgrades(
         self,
