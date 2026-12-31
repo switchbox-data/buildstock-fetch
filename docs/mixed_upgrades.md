@@ -188,6 +188,25 @@ load_annual = mus.read_load_curve_annual().collect()
 # All methods return Polars LazyFrames - call .collect() to execute
 ```
 
+### Reading several years
+
+A read returns a copy of each building's rows for every year asked for, with the upgrade the building is on in that year in `upgrade_id` and the year in `year`. Most buildings are on the same upgrade for several years, so each upgrade is read from storage once, for the buildings that are on it in any of the years, and the rows are then repeated for each year. A scenario of one upgrade over three years makes two reads: one of the upgrade and one of baseline.
+
+So ask for the years you need in one call. A call for each year reads the same load curves again every time:
+
+```python
+# One read of each upgrade
+load_hourly = mus.read_load_curve_hourly(years=[0, 1, 2])
+
+# Three reads of each upgrade
+by_year = [mus.read_load_curve_hourly(years=[year]) for year in [0, 1, 2]]
+```
+
+Two things to know about the result:
+
+- The rows are in no particular order. Sort them if you need one.
+- The result is as large as before: every building's load curve, once for each year. Aggregate before you collect where you can, as in `.group_by("year", "upgrade_id").agg(...)`. To collect all the rows of several years, `collect(engine="streaming")` needs the least memory.
+
 ## Exporting for CAIRO
 
 Export your scenario to a CSV format compatible with CAIRO (or other analysis tools):
@@ -349,7 +368,7 @@ A building then has no rows in the years it is on an upgrade it has no load curv
 
 1. **Sampling**: Use `sample_n` to work with a representative subset of buildings
 2. **Lazy Evaluation**: `read_*` methods return LazyFrames - only call `.collect()` when you need results
-3. **Specific Years**: Read only needed years: `read_metadata(years=[0, 1])` instead of all years
+3. **Specific Years**: Read only needed years: `read_metadata(years=[0, 1])` instead of all years, in one call and not one call for each year
 4. **State Filtering**: Download and analyze only relevant states
 
 ## Example: Complete Analysis Workflow

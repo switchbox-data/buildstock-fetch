@@ -251,6 +251,113 @@ def test_building_stored_in_one_layout_only_is_read_and_not_reported(
     assert not caplog.records
 
 
+# --- One read of each upgrade for all the years ---
+
+
+def record_reads(mus: MixedUpgradeScenario, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, list[int]]]:
+    """Record every read the scenario makes from now on: the file type, the upgrade and the buildings, sorted."""
+    _ = mus.materialized_scenario  # Finding the scenario's buildings reads the baseline metadata. That isn't counted.
+    reads: list[tuple[str, str, list[int]]] = []
+    read_parquets = mus.baseline_reader.read_parquets
+
+    def recording(file_type: str, upgrades: str, building_ids: list[int]) -> pl.LazyFrame:
+        reads.append((file_type, upgrades, sorted(building_ids)))
+        return read_parquets(file_type, upgrades=upgrades, building_ids=building_ids)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(mus.baseline_reader, "read_parquets", recording)
+    return reads
+
+
+def buildings_on(mus: MixedUpgradeScenario, upgrade: int, year: int) -> list[int]:
+    """The buildings the scenario has on an upgrade in a year, sorted."""
+    return sorted(bldg_id for bldg_id, on in mus.materialized_scenario[year].items() if on == upgrade)
+
+
+@pytest.mark.parametrize("stored", list(FOLDERS))
+def test_each_upgrade_is_read_once_for_all_the_years(
+    stored: Stored, tmp_path: Path, bldg_ids: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A building is on an upgrade for several years, and its load curve is read once for all of them.
+
+    bsf 1.7.1 read an upgrade again for each year: five reads here, of 60 load curves, where 35 are stored.
+    """
+    mus = scenario(write_data(tmp_path / "data", bldg_ids, stored))
+    reads = record_reads(mus, monkeypatch)
+
+    rows = mus.read_load_curve_hourly().select(COLUMNS).collect().sort(COLUMNS)
+
+    # Every building is on the upgrade by year 2, and 15 of the 20 are at baseline in year 0.
+    at_baseline = buildings_on(mus, 0, year=0)
+    assert len(at_baseline) == 15
+    assert reads == [("load_curve_hourly", "2", sorted(bldg_ids)), ("load_curve_hourly", "0", at_baseline)]
+    # The rows are the same in every layout: a building's load curve at its upgrade, once for each year.
+    assert rows.equals(expected_rows(mus))
+
+    reads.clear()
+    metadata = mus.read_metadata().collect()
+    assert reads == [("metadata", "2", sorted(bldg_ids)), ("metadata", "0", at_baseline)]
+    assert assignment(metadata) == mus.materialized_scenario
+
+
+@pytest.mark.parametrize("years", [[1], [2], [0, 2], [2, 0]], ids=str)
+def test_only_the_years_asked_for_are_read(
+    years: list[int], tmp_path: Path, bldg_ids: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An upgrade is read for the buildings on it in one of the years asked for, and not read if there are none."""
+    mus = scenario(write_data(tmp_path / "data", bldg_ids, "both"))
+    reads = record_reads(mus, monkeypatch)
+
+    rows = mus.read_load_curve_hourly(years=years).select(COLUMNS).collect().sort(COLUMNS)
+
+    assert rows.equals(expected_rows(mus).filter(pl.col("year").is_in(years)))
+    # Adoption only grows: the last year has the most buildings on the upgrade, and the first the most at baseline.
+    expected = [
+        ("load_curve_hourly", "2", buildings_on(mus, UPGRADE, year=max(years))),
+        ("load_curve_hourly", "0", buildings_on(mus, 0, year=min(years))),
+    ]
+    assert reads == [read for read in expected if read[2]]
+    assert len(reads) == (1 if years == [2] else 2)
+
+
+def test_reading_several_years_gives_the_columns_of_reading_one(tmp_path: Path, bldg_ids: list[int]) -> None:
+    """The scenario's year takes the place of the `year` column of NREL's load curves, which is the calendar year."""
+    mus = scenario(write_data(tmp_path / "data", bldg_ids, "per_building"))
+    stored = mus.baseline_reader.read_load_curve_hourly("0").collect_schema()
+    assert stored["year"] == pl.Int32
+
+    several_years = mus.read_load_curve_hourly().collect_schema()
+
+    assert several_years.names() == [*stored.names(), "upgrade_id"]
+    assert several_years == mus.read_load_curve_hourly(years=[0]).collect_schema()
+    assert mus.read_load_curve_hourly().select("year").unique().collect()["year"].sort().to_list() == [0, 1, 2]
+    assert mus.read_metadata().collect_schema() == mus.read_metadata(years=[0]).collect_schema()
+
+
+def test_two_upgrades_are_each_read_once(tmp_path: Path, bldg_ids: list[int], monkeypatch: pytest.MonkeyPatch) -> None:
+    """With two upgrades, the buildings that adopt one of them later are not the ones that follow the first adopters."""
+    data_path = write_data(tmp_path / "data", bldg_ids, "per_building")
+    release_dir = data_path / RELEASE
+    folder = release_dir / "load_curve_hourly" / f"state={STATE}" / "upgrade=01"
+    folder.mkdir()
+    for bldg_id in bldg_ids:
+        load_curve(bldg_id, 1).write_parquet(folder / f"{bldg_id}-1.parquet")
+    write_metadata(release_dir, bldg_ids, upgrade="01")
+    # Of the 20 buildings: 2, 4 and 4 are on upgrade 1 in the three years, and 4, 4 and 10 on upgrade 2.
+    mus = scenario(data_path, scenario={1: [0.1, 0.2, 0.2], UPGRADE: [0.2, 0.2, 0.5]})
+    reads = record_reads(mus, monkeypatch)
+
+    rows = mus.read_load_curve_hourly().select(COLUMNS).collect().sort(COLUMNS)
+
+    assert rows.equals(expected_rows(mus))
+    assert assignment(rows) == mus.materialized_scenario
+    assert [(upgrade, len(buildings)) for _, upgrade, buildings in reads] == [("1", 4), ("2", 10), ("0", 14)]
+    assert reads == [
+        ("load_curve_hourly", "1", buildings_on(mus, 1, year=2)),
+        ("load_curve_hourly", "2", buildings_on(mus, UPGRADE, year=2)),
+        ("load_curve_hourly", "0", buildings_on(mus, 0, year=0)),
+    ]
+
+
 # --- Buildings with a load curve at baseline and none at the upgrade ---
 
 

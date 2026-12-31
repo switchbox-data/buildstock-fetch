@@ -8,7 +8,7 @@ upgrades over time.
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Iterable
+from collections.abc import Collection
 from functools import cached_property
 from pathlib import Path
 from random import Random
@@ -741,22 +741,44 @@ class MixedUpgradeScenario:
             f" (example IDs: {missing[:sample_size]})" if sample_size else "",
         )
 
-    def _read_for_upgrade(
-        self,
-        file_type: FileType,
-        upgrade_id: int,
-        bldg_ids: Iterable[int],
-        year_idx: int,
-        available_ids_by_upgrade: dict[int, frozenset[int]],
+    def _buildings_by_year(self, years: list[int]) -> list[tuple[int, dict[int, list[int]]]]:
+        """The buildings on each upgrade of the scenario, and then the ones at baseline, in each of these years."""
+        bldgs, allocations = self._allocation_plan
+        total = len(bldgs)
+        on_upgrade: dict[int, dict[int, list[int]]] = {uid: {} for uid in self._upgrade_ids}
+        at_baseline: dict[int, list[int]] = {}
+        for year_idx in years:
+            total_adopted = 0
+            for uid in self._upgrade_ids:
+                target = int(self.scenario[uid][year_idx] * total)
+                total_adopted += target
+                on_upgrade[uid][year_idx] = allocations[uid][:target]
+            # Baseline = remaining buildings after all upgrade allocations.
+            at_baseline[year_idx] = bldgs[total_adopted:]
+        return [*on_upgrade.items(), (0, at_baseline)]
+
+    def _read_upgrade(
+        self, file_type: FileType, upgrade_id: int, bldg_ids_by_year: dict[int, list[int]]
     ) -> pl.LazyFrame | None:
-        """Read data for a specific upgrade and set of building IDs."""
-        bldg_ids_list = list(bldg_ids)
-        if not bldg_ids_list:
+        """Read an upgrade once, for every building that is on it in one of the years.
+
+        A building's rows come back once for each year it is on the upgrade, with that year in `year`.
+
+        Args:
+            bldg_ids_by_year: The buildings on the upgrade in each year that is asked for.
+        """
+        on_upgrade = {year_idx: bldg_ids for year_idx, bldg_ids in bldg_ids_by_year.items() if bldg_ids}
+        if not on_upgrade:
             return None
-        if available_ids_by_upgrade:
-            available_ids = available_ids_by_upgrade.get(upgrade_id, frozenset())
-            self._warn_on_missing_ids(file_type, upgrade_id, year_idx, bldg_ids_list, available_ids)
-        lf = self.baseline_reader.read_parquets(file_type, upgrades=str(upgrade_id), building_ids=bldg_ids_list)
+        years_of_building = pl.concat([
+            pl.DataFrame({"bldg_id": bldg_ids}, schema={"bldg_id": pl.Int64}).with_columns(
+                pl.lit(year_idx, dtype=pl.Int32).alias("year")
+            )
+            for year_idx, bldg_ids in on_upgrade.items()
+        ])
+        # A building that stays on the upgrade is in the list of every year, and is read once.
+        bldg_ids = years_of_building["bldg_id"].unique(maintain_order=True).to_list()
+        lf = self.baseline_reader.read_parquets(file_type, upgrades=str(upgrade_id), building_ids=bldg_ids)
         if file_type == "metadata":
             lf = lf.rename({"upgrade": "upgrade_id"})
             factors = self._weight_factor_by_state
@@ -766,56 +788,45 @@ class MixedUpgradeScenario:
                 lf = lf.with_columns(pl.col("weight") * factor)
         else:
             lf = lf.with_columns(pl.lit(upgrade_id).alias("upgrade_id"))
-        return lf.with_columns(pl.lit(year_idx).alias("year"))
-
-    def _process_year(
-        self,
-        file_type: FileType,
-        year_idx: int,
-        bldgs: list[int],
-        allocations: dict[int, list[int]],
-        total: int,
-        available_ids_by_upgrade: dict[int, frozenset[int]],
-    ) -> pl.LazyFrame | None:
-        """Process data for a single year, reading all upgrades and baseline."""
-        year_dfs: list[pl.LazyFrame] = []
-        total_adopted = 0
-
-        for uid in self._upgrade_ids:
-            target = int(self.scenario[uid][year_idx] * total)
-            total_adopted += target
-            lf = self._read_for_upgrade(file_type, uid, allocations[uid][:target], year_idx, available_ids_by_upgrade)
-            if lf is not None:
-                year_dfs.append(lf)
-
-        # Baseline = remaining buildings after all upgrade allocations.
-        lf = self._read_for_upgrade(file_type, 0, bldgs[total_adopted:], year_idx, available_ids_by_upgrade)
-        if lf is not None:
-            year_dfs.append(lf)
-
-        if year_dfs:
-            return pl.concat(year_dfs, how="vertical_relaxed")
-        return None
+        if len(on_upgrade) == 1:
+            # One year: every building read is in it, so there is nothing to join.
+            return lf.with_columns(pl.lit(next(iter(on_upgrade)), dtype=pl.Int32).alias("year"))
+        # The join repeats a building's rows once for each year it is on the upgrade.
+        columns = lf.collect_schema()
+        years_of_building = years_of_building.cast({"bldg_id": columns["bldg_id"]})
+        if "year" not in columns:
+            return lf.join(years_of_building.lazy(), on="bldg_id", how="inner")
+        # NREL's load curves have a `year` column, the calendar year. The scenario's year takes its place.
+        return lf.drop("year").join(years_of_building.lazy(), on="bldg_id", how="inner").select(columns.names())
 
     def _read_data_for_scenario(self, file_type: FileType, years: list[int] | None = None) -> pl.LazyFrame:
-        """Read data across upgrades and years without full materialization."""
+        """Read data across upgrades and years without full materialization.
+
+        Each upgrade is read once, however many years are asked for: an upgrade's rows are
+        joined to the years in which each building is on it. The rows come upgrade by
+        upgrade, baseline last, in no particular order within an upgrade.
+        """
         years = sorted(self._validate_years(years))
         self._validate_data_availability(file_type)
         available_ids_by_upgrade = self._available_bldg_ids_by_upgrade(file_type)
-        # Build order + per-upgrade adopter lists once; slice per year.
-        bldgs, allocations = self._allocation_plan
-        total = len(bldgs)
+        by_upgrade = self._buildings_by_year(years)
 
-        all_year_dfs: list[pl.LazyFrame] = []
-        for year_idx in years:
-            year_df = self._process_year(file_type, year_idx, bldgs, allocations, total, available_ids_by_upgrade)
-            if year_df is not None:
-                all_year_dfs.append(year_df)
+        if available_ids_by_upgrade:
+            for year_idx in years:
+                for upgrade_id, bldg_ids_by_year in by_upgrade:
+                    available_ids = available_ids_by_upgrade.get(upgrade_id, frozenset())
+                    on_upgrade = bldg_ids_by_year[year_idx]
+                    self._warn_on_missing_ids(file_type, upgrade_id, year_idx, on_upgrade, available_ids)
 
-        if not all_year_dfs:
+        frames = [
+            lf
+            for upgrade_id, bldg_ids_by_year in by_upgrade
+            if (lf := self._read_upgrade(file_type, upgrade_id, bldg_ids_by_year)) is not None
+        ]
+        if not frames:
             return pl.LazyFrame({"bldg_id": [], "upgrade_id": [], "year": []})
 
-        return pl.concat(all_year_dfs, how="vertical_relaxed")
+        return pl.concat(frames, how="vertical_relaxed")
 
     def read_metadata(self, years: list[int] | None = None) -> pl.LazyFrame:
         """Read metadata for specified years in the scenario.
@@ -828,6 +839,10 @@ class MixedUpgradeScenario:
         `weight` is multiplied by the factor of the building's state, so that the weights
         of each state add up to what they did with every sampled building: see
         `weight_factors`.
+
+        Each upgrade is read once, however many years are asked for, so one call for
+        several years reads less than one call for each year. The rows are in no
+        particular order.
 
         Args:
             years: List of year indices to include (0-indexed), or None for all years.
@@ -857,6 +872,10 @@ class MixedUpgradeScenario:
     def read_load_curve_15min(self, years: list[int] | None = None) -> pl.LazyFrame:
         """Read 15-minute load curve data for specified years in the scenario.
 
+        Each upgrade is read once, however many years are asked for, so one call for
+        several years reads less than one call for each year. The rows are in no
+        particular order.
+
         Args:
             years: List of year indices to include, or None for all years.
 
@@ -876,6 +895,10 @@ class MixedUpgradeScenario:
 
     def read_load_curve_hourly(self, years: list[int] | None = None) -> pl.LazyFrame:
         """Read hourly load curve data for specified years in the scenario.
+
+        Each upgrade is read once, however many years are asked for, so one call for
+        several years reads less than one call for each year. The rows are in no
+        particular order.
 
         Args:
             years: List of year indices to include, or None for all years.
@@ -897,6 +920,10 @@ class MixedUpgradeScenario:
     def read_load_curve_daily(self, years: list[int] | None = None) -> pl.LazyFrame:
         """Read daily load curve data for specified years in the scenario.
 
+        Each upgrade is read once, however many years are asked for, so one call for
+        several years reads less than one call for each year. The rows are in no
+        particular order.
+
         Args:
             years: List of year indices to include, or None for all years.
 
@@ -916,6 +943,10 @@ class MixedUpgradeScenario:
 
     def read_load_curve_annual(self, years: list[int] | None = None) -> pl.LazyFrame:
         """Read annual load curve data for specified years in the scenario.
+
+        Each upgrade is read once, however many years are asked for, so one call for
+        several years reads less than one call for each year. The rows are in no
+        particular order.
 
         Args:
             years: List of year indices to include, or None for all years.
