@@ -1174,11 +1174,7 @@ def _compare_layouts(store: _Store, pair: _Folder, per_building_names: Collectio
     how a reader finds it. The rows are not compared.
     """
     in_bulk = _bldg_ids_in_bulk(store, pair)
-    in_files = {
-        int(name[1])
-        for name in map(_PER_BUILDING_NAME.fullmatch, per_building_names)
-        if name is not None and int(name[2]) == int(pair.upgrade)
-    }
+    in_files = _bldg_ids_with_a_file(per_building_names, pair.upgrade)
     if in_bulk == in_files:
         return None
     return LayoutDifference(
@@ -1191,6 +1187,18 @@ def _compare_layouts(store: _Store, pair: _Folder, per_building_names: Collectio
         only_in_per_building=frozenset(in_files - in_bulk),
         only_in_bulk=frozenset(in_bulk - in_files),
     )
+
+
+def _bldg_ids_with_a_file(names: Iterable[str], upgrade: str) -> set[int]:
+    """The buildings that have a per-building file of an upgrade, among the file names of a folder.
+
+    A building has one if a file has the name bsf gives it, which is how a reader finds it.
+    """
+    return {
+        int(name[1])
+        for name in map(_PER_BUILDING_NAME.fullmatch, names)
+        if name is not None and int(name[2]) == int(upgrade)
+    }
 
 
 def _bldg_ids_in_bulk(store: _Store, folder: _Folder) -> set[int]:

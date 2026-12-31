@@ -13,6 +13,7 @@ import shutil
 import warnings
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 import pyarrow.parquet as pq
@@ -699,6 +700,141 @@ def test_command_in_the_warning_writes_the_per_building_files(
     assert frame.height == HOURS
 
 
+# --- Which buildings are stored ---
+
+
+@pytest.fixture
+def late(ri_pumas: dict[int, str | None]) -> int:
+    """A Rhode Island building that is not one of the fifty."""
+    return sorted(ri_pumas)[BUILDINGS]
+
+
+@pytest.fixture
+def differing(both: Path, bldg_ids: list[int], late: int) -> Path:
+    """Both layouts, holding different buildings.
+
+    One of the fifty has lost its per-building file, so only the bulk layout holds it. One
+    more building was downloaded after the conversion, so it only has a per-building file.
+    """
+    folder = both / RELEASE / PER_BUILDING
+    (folder / f"{bldg_ids[4]}-0.parquet").unlink()
+    building_frame(late).write_parquet(folder / f"{late}-0.parquet")
+    return both
+
+
+def upload(s3: Any, bucket: str, data_path: Path) -> str:
+    """Copy a data folder to the fake S3 server, and return its URL."""
+    for path in sorted((data_path / RELEASE).rglob("*.parquet")):
+        s3.put_object(Bucket=bucket, Key=f"data/{path.relative_to(data_path).as_posix()}", Body=path.read_bytes())
+    return f"s3://{bucket}/data"
+
+
+@pytest.mark.parametrize(
+    ("stored", "per_building", "bulk"),
+    [("per_building_only", True, False), ("bulk_only", False, True), ("both", True, True)],
+)
+def test_stored_buildings_are_the_same_whichever_layout_holds_them(
+    stored: str, per_building: bool, bulk: bool, request: pytest.FixtureRequest, bldg_ids: list[int]
+) -> None:
+    frame = reader(request.getfixturevalue(stored)).stored_buildings("load_curve_hourly")
+
+    assert dict(frame.schema) == {
+        "state": pl.String,
+        "upgrade": pl.Int64,
+        "bldg_id": pl.Int64,
+        "per_building": pl.Boolean,
+        "bulk": pl.Boolean,
+    }
+    assert frame.rows() == [(STATE, 0, bldg_id, per_building, bulk) for bldg_id in bldg_ids]
+
+
+def test_stored_buildings_says_which_layout_holds_each_building(
+    differing: Path, bldg_ids: list[int], late: int
+) -> None:
+    frame = reader(differing).stored_buildings("load_curve_hourly", "0")
+
+    layouts = {bldg_id: (per_building, bulk) for _, _, bldg_id, per_building, bulk in frame.rows()}
+    in_both = dict.fromkeys(bldg_ids, (True, True))
+    assert layouts == {**in_both, bldg_ids[4]: (False, True), late: (True, False)}
+
+
+def test_a_per_building_file_is_one_with_the_name_bsf_gives_it(per_building_only: Path, bldg_ids: list[int]) -> None:
+    """A read finds a building's file by that name, so a file with another name isn't one."""
+    folder = per_building_only / RELEASE / PER_BUILDING
+    (folder / "notes.txt").write_text("not a load curve")
+    building_frame(7).write_parquet(folder / "7-1.parquet")  # named for another upgrade
+    building_frame(8).write_parquet(folder / "building-8.parquet")
+
+    assert reader(per_building_only).stored_buildings("load_curve_hourly")["bldg_id"].to_list() == bldg_ids
+
+
+def test_stored_buildings_of_the_states_upgrades_and_buildings_asked_for(both: Path, bldg_ids: list[int]) -> None:
+    in_ct = sorted(puma_by_bldg_id(RELEASE, "CT"))[:6]
+    write_per_building(both / RELEASE, bldg_ids[:3], upgrade="02")
+    write_per_building(both / RELEASE, in_ct, state="CT")
+    write_per_building(both / RELEASE, in_ct[:2], state="CT", upgrade="02")
+    bsr = BuildStockRead(both, RELEASE, states=[STATE, "CT"])
+
+    every = bsr.stored_buildings("load_curve_hourly")
+    assert every.group_by("state", "upgrade").len().sort("state", "upgrade").rows() == [
+        ("CT", 0, 6),
+        ("CT", 2, 2),
+        (STATE, 0, BUILDINGS),
+        (STATE, 2, 3),
+    ]
+    assert every.equals(every.sort("state", "upgrade", "bldg_id"))
+    assert bsr.stored_buildings("load_curve_hourly", "2")["bldg_id"].to_list() == [*in_ct[:2], *bldg_ids[:3]]
+    # A listed building is reported where it is stored. One that is stored nowhere has no row.
+    listed = bsr.stored_buildings("load_curve_hourly", ["0", "2"], [bldg_ids[1], in_ct[5], 10**9])
+    assert listed.select("state", "upgrade", "bldg_id").rows() == [
+        ("CT", 0, in_ct[5]),
+        (STATE, 0, bldg_ids[1]),
+        (STATE, 2, bldg_ids[1]),
+    ]
+    none = bsr.stored_buildings("load_curve_hourly", building_ids=[])
+    assert none.is_empty() and none.columns == every.columns
+    only_ri = BuildStockRead(both, RELEASE, states=STATE).stored_buildings("load_curve_hourly")
+    assert only_ri["state"].unique().to_list() == [STATE]
+    with pytest.raises(UpgradeNotFoundError):
+        bsr.stored_buildings("load_curve_hourly", "1")
+
+
+def test_stored_buildings_are_the_sampled_ones_when_there_is_a_sample(both: Path) -> None:
+    bsr = BuildStockRead(both, RELEASE, states=STATE, sample_n=5, random=1)
+
+    frame = bsr.stored_buildings("load_curve_hourly")
+
+    assert frame.height == 5
+    assert set(frame["bldg_id"]) == bsr.sampled_buildings
+
+
+def test_stored_buildings_is_for_load_curves_stored_per_building(both: Path) -> None:
+    with pytest.raises(ValueError, match="load curves stored per building"):
+        reader(both).stored_buildings("metadata")
+
+
+def test_stored_buildings_looks_at_a_bulk_folder_again_when_it_changes(both: Path, bldg_ids: list[int]) -> None:
+    bsr = reader(both)
+    assert bsr.stored_buildings("load_curve_hourly").filter("bulk")["bldg_id"].to_list() == bldg_ids
+
+    shutil.rmtree(both / RELEASE / "load_curve_hourly_bulk")
+    for path in sorted((both / RELEASE / PER_BUILDING).glob("*.parquet"))[25:]:
+        path.unlink()
+    convert_load_curves(both, RELEASE, "bulk", rows_per_row_group=ROWS * 4, rows_per_file=ROWS * 8)
+    kept = sorted(int(path.name.split("-")[0]) for path in (both / RELEASE / PER_BUILDING).glob("*.parquet"))
+
+    assert bsr.stored_buildings("load_curve_hourly").rows() == [(STATE, 0, bldg_id, True, True) for bldg_id in kept]
+
+
+def test_stored_buildings_in_s3(s3: Any, bucket: str, differing: Path) -> None:
+    on_disk = reader(differing).stored_buildings("load_curve_hourly")
+
+    in_s3 = BuildStockRead(upload(s3, bucket, differing), RELEASE, states=STATE).stored_buildings("load_curve_hourly")  # type: ignore[arg-type]
+
+    assert on_disk.height == BUILDINGS + 1
+    assert in_s3.equals(on_disk)
+
+
 # --- Mixed upgrade scenarios, which read through BuildStockRead ---
 
 
@@ -729,5 +865,5 @@ def test_mixed_upgrade_scenario_reads_load_curves_stored_in_the_bulk_layout(
     adopted = frame.group_by("year", "upgrade_id").agg(pl.col("bldg_id").n_unique()).sort("year", "upgrade_id")
     assert adopted.rows() == [(0, 0, 5), (0, 1, 5), (1, 1, 10)]
     assert frame.height == 20 * ROWS
-    # The buildings of a bulk folder can't be told from file names, so none is reported missing.
-    assert not [record for record in caplog.records if "Missing" in record.message]
+    # Every building is in one layout or the other at its upgrade, so none is reported missing.
+    assert not caplog.records

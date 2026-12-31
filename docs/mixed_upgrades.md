@@ -226,6 +226,16 @@ bsf \
 
 If scenario data is missing, `MixedUpgradeScenario` will raise a `ScenarioDataNotFoundError` indicating which upgrades are missing.
 
+Load curves can be stored one file per building, in the bulk layout, or both: see [Bulk layout for load curves](usage.md#bulk-layout-for-load-curves). The scenario reads either, and an upgrade or a building counts as stored when either layout holds it.
+
+A building can be missing at one upgrade only, for example when NREL has no load curve for it at that upgrade. Before reading, the scenario asks `BuildStockRead.stored_buildings` which buildings are stored at each upgrade. For each year and upgrade it logs a warning that says how many of the buildings on that upgrade have no load curve stored there, with some of their IDs:
+
+```
+load_curve_hourly: 1 of the 10 buildings on upgrade 2 in year_idx 1 have no load curve stored at that upgrade, so their rows are missing (example IDs: [373])
+```
+
+The rows of those buildings are missing from the result for the years they are on that upgrade.
+
 ## Performance Tips
 
 1. **Sampling**: Use `sample_n` to work with a representative subset of buildings

@@ -471,6 +471,8 @@ load_curve_hourly: 12 of the buildings this read covers could not be downloaded,
 
 The read still returns the rows of every other building. The warning is the same for both [layouts](#bulk-layout-for-load-curves), because the bulk layout is written from what was downloaded. A sum or an average over the result leaves those buildings out.
 
+The warning comes from the error log, so it only covers buildings a download reported. To check the folder itself, for example after files were copied or deleted, ask [which buildings are stored](#which-buildings-are-stored).
+
 ## Reading downloaded data
 
 `BuildStockRead` is the main interface for reading what `bsf` downloads. Use it for metadata and load curves, instead of opening the Parquet files by path with Polars, pandas or DuckDB.
@@ -497,6 +499,7 @@ Every read returns a Polars `LazyFrame`, so nothing is read until you call `.col
 | `read_load_curve_15min`, `read_load_curve_hourly`, `read_load_curve_daily`, `read_load_curve_monthly` | Load curves, from per-building files or the [bulk layout](#bulk-layout-for-load-curves) |
 | `read_load_curve_annual` | Annual load curves |
 | `read_parquets` | Any of the above, with the file type given as an argument |
+| `stored_buildings` | No data: it lists [which buildings have load curves stored](#which-buildings-are-stored), and in which layout |
 
 Reading through `BuildStockRead` matters because where and how the files are stored is `bsf`'s business, and it changes:
 
@@ -754,3 +757,43 @@ or download them from NREL again to a folder on your disk, and copy them to the 
 ```
 
 Nothing is downloaded or converted for you. A list of buildings can also be given to `bsf convert` as a CSV or Parquet file with a `bldg_id` column. The two thresholds keep the warning for reads where it pays: half the time rules out near ties, where the estimate isn't precise enough to tell, and 30 seconds rules out short reads, where converting would take longer than it saves.
+
+### Which buildings are stored
+
+`stored_buildings` lists the buildings that have load curves stored, without reading the load curves. Use it to check a folder before a long read, for example whether every building of your list has a load curve at the upgrade you need:
+
+```python
+bsr = BuildStockRead("s3://my-bucket/data", "res_2024_amy2018_2", states="RI")
+stored = bsr.stored_buildings("load_curve_hourly", upgrades=["0", "2"])
+```
+
+```
+┌───────┬─────────┬─────────┬──────────────┬───────┐
+│ state ┆ upgrade ┆ bldg_id ┆ per_building ┆ bulk  │
+╞═══════╪═════════╪═════════╪══════════════╪═══════╡
+│ RI    ┆ 0       ┆ 373     ┆ true         ┆ true  │
+│ RI    ┆ 0       ┆ 590     ┆ true         ┆ false │
+│ …     ┆ …       ┆ …       ┆ …            ┆ …     │
+│ RI    ┆ 2       ┆ 373     ┆ false        ┆ true  │
+└───────┴─────────┴─────────┴──────────────┴───────┘
+```
+
+It returns a Polars `DataFrame` with one row for each state, upgrade and building stored. A building that neither layout holds has no row.
+
+| Column | Meaning |
+|--------|---------|
+| `state`, `upgrade` | As a read adds them to load curves |
+| `bldg_id` | The building |
+| `per_building` | Whether the building has a per-building file, by the name `bsf` gives it (`<building ID>-<upgrade>.parquet`) |
+| `bulk` | Whether the bulk layout has rows for the building |
+
+The arguments work as they do for a read: `upgrades` and `building_ids` narrow the list, the reader's `states` and `sample_n` apply, and an upgrade that isn't stored raises an error. It covers the load curve types that have layouts: 15-minute, hourly, daily and monthly.
+
+To list the buildings of your list that are missing at an upgrade:
+
+```python
+have = set(bsr.stored_buildings("load_curve_hourly", upgrades="2", building_ids=my_buildings)["bldg_id"])
+missing = sorted(set(my_buildings) - have)
+```
+
+The per-building files are found by listing their folder. The buildings of the bulk layout are read from its `bldg_id` column, which is small: 88 KB of the 2.6 GB of Rhode Island's hourly curves at upgrade 0 (1,911 buildings). On disk the call took 0.08 seconds for that folder.

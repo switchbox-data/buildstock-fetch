@@ -74,6 +74,17 @@ def scenario(data_path: Path | str) -> MixedUpgradeScenario:
     return MixedUpgradeScenario(data_path, "test", RELEASE, states=STATE, random=42, scenario=SCENARIO)  # type: ignore[arg-type]
 
 
+def adopter_in_year_1(tmp_path: Path, bldg_ids: list[int]) -> int:
+    """A building that is at baseline in year 0 and on the upgrade from year 1.
+
+    Who adopts when depends on the metadata and the random seed only, so it is read from a
+    scenario over a folder that holds the metadata alone.
+    """
+    write_metadata(tmp_path / "plan" / RELEASE, bldg_ids)
+    upgrade_of = scenario(tmp_path / "plan").materialized_scenario
+    return next(bldg_id for bldg_id in bldg_ids if (upgrade_of[0][bldg_id], upgrade_of[1][bldg_id]) == (0, UPGRADE))
+
+
 def expected_rows(mus: MixedUpgradeScenario) -> pl.DataFrame:
     """Every building's load curve in every year, at the upgrade the scenario assigns it that year."""
     frames = [
@@ -115,3 +126,31 @@ def test_scenario_reads_hourly_load_curves_stored_only_in_the_bulk_layout(
     assert rows.group_by("year").agg(pl.col("bldg_id").n_unique())["bldg_id"].to_list() == [BUILDINGS] * 3
     assert rows.height == 3 * BUILDINGS * ROWS
     assert not caplog.records
+
+
+@pytest.mark.parametrize("in_s3", [False, True], ids=["on-disk", "in-s3"])
+@pytest.mark.parametrize("stored", list(FOLDERS))
+def test_building_with_no_load_curve_at_its_upgrade_is_reported_in_every_layout(
+    stored: Stored,
+    in_s3: bool,
+    tmp_path: Path,
+    bldg_ids: list[int],
+    request: pytest.FixtureRequest,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The warning used to come from the names of per-building files, so nothing was reported
+    for an upgrade that had a bulk folder."""
+    missing = adopter_in_year_1(tmp_path, bldg_ids)
+    data_path: Path | str = write_data(tmp_path / "data", bldg_ids, stored, without=[missing])
+    if in_s3:
+        data_path = upload(request.getfixturevalue("s3"), request.getfixturevalue("bucket"), tmp_path / "data")
+
+    with caplog.at_level(logging.WARNING, logger="buildstock_fetch"):
+        scenario(data_path).read_load_curve_hourly()
+
+    # The building is on the upgrade in years 1 and 2, and is reported for each.
+    assert [record.getMessage() for record in caplog.records] == [
+        f"load_curve_hourly: 1 of the {adopters} buildings on upgrade 2 in year_idx {year} have no load curve "
+        f"stored at that upgrade, so their rows are missing (example IDs: [{missing}])"
+        for year, adopters in ((1, 10), (2, 20))
+    ]

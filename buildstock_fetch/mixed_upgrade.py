@@ -7,9 +7,7 @@ upgrades over time.
 
 from __future__ import annotations
 
-import contextlib
 import logging
-import re
 from collections.abc import Collection, Iterable
 from functools import cached_property
 from pathlib import Path
@@ -19,7 +17,7 @@ import polars as pl
 from cloudpathlib import S3Path
 from typing_extensions import final, override
 
-from buildstock_fetch.bulk import BULK_FOLDER_SUFFIX
+from buildstock_fetch.bulk import BULK_FOLDER_SUFFIX, LOAD_CURVE_FILE_TYPES
 from buildstock_fetch.explore import DownloadedData, filter_downloads
 from buildstock_fetch.read import BuildStockRead, DataNotFoundError
 from buildstock_fetch.releases import BuildstockRelease, BuildstockReleases
@@ -349,46 +347,23 @@ class MixedUpgradeScenario:
             raise ScenarioDataNotFoundError(file_type, missing_upgrades)
 
     def _available_bldg_ids_by_upgrade(self, file_type: FileType) -> dict[int, frozenset[int]]:
-        per_building_types = {
-            "load_curve_15min",
-            "load_curve_hourly",
-            "load_curve_daily",
-            "load_curve_monthly",
-            "load_curve_annual",
-        }
-        if file_type not in per_building_types:
+        """The buildings that have load curves of this type stored, for each upgrade the scenario uses.
+
+        The reader is asked, so a building counts when either layout holds it. Empty for a
+        file type that isn't stored per building: nothing is checked for those.
+        """
+        if file_type not in LOAD_CURVE_FILE_TYPES:
             return {}
 
         cached = self._available_bldg_ids_cache.get(file_type)
         if cached is not None:
             return cached
 
-        needed_upgrades = {0, *self._upgrade_ids}
-        available: dict[int, set[int]] = {uid: set() for uid in needed_upgrades}
-
-        # Scan parquet directory structure directly
-        for upgrade_dir in self._upgrade_dirs(file_type):
-            try:
-                upgrade_id = int(upgrade_dir.name.removeprefix("upgrade="))
-                if upgrade_id not in available:
-                    continue
-
-                # List files and extract building IDs from filenames
-                for file_path in upgrade_dir.glob("*.parquet"):
-                    match = re.match(r"^(\d+)-", file_path.name)
-                    if match:
-                        bldg_id = int(match.group(1))
-                        available[upgrade_id].add(bldg_id)
-            except (ValueError, AttributeError):
-                continue
-
-        # The buildings of the bulk layout can't be told from file names, so an upgrade stored
-        # that way is left without a list, and reading it doesn't warn about missing files.
-        for upgrade_dir in self._upgrade_dirs(file_type + BULK_FOLDER_SUFFIX):
-            with contextlib.suppress(ValueError):
-                available.pop(int(upgrade_dir.name.removeprefix("upgrade=")), None)
-
-        cached = {uid: frozenset(ids) for uid, ids in available.items()}
+        needed_upgrades = sorted({0, *self._upgrade_ids})
+        stored = self.baseline_reader.stored_buildings(file_type, upgrades=[str(uid) for uid in needed_upgrades])
+        cached = {
+            uid: frozenset(stored.filter(pl.col("upgrade") == uid)["bldg_id"].to_list()) for uid in needed_upgrades
+        }
         self._available_bldg_ids_cache[file_type] = cached
         return cached
 
@@ -401,19 +376,19 @@ class MixedUpgradeScenario:
         available_ids: frozenset[int],
         sample_size: int = 10,
     ) -> None:
-        if not requested_ids or not available_ids:
-            return
+        """Warn about the buildings on an upgrade in a year that have no load curve stored at that upgrade."""
         missing = [bldg_id for bldg_id in requested_ids if bldg_id not in available_ids]
         if not missing:
             return
         logger = logging.getLogger(__name__)
         logger.warning(
-            "Missing %s files for upgrade %s in year_idx %s: %s of %s requested IDs not found%s",
+            "%s: %s of the %s buildings on upgrade %s in year_idx %s have no load curve stored at that upgrade,"
+            " so their rows are missing%s",
             file_type,
-            upgrade_id,
-            year_idx,
             len(missing),
             len(requested_ids),
+            upgrade_id,
+            year_idx,
             f" (example IDs: {missing[:sample_size]})" if sample_size else "",
         )
 

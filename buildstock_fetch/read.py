@@ -18,6 +18,7 @@ from buildstock_fetch.bulk import (
     PUMA_COLUMN,
     Layout,
     Location,
+    _bldg_ids_with_a_file,
     _join,
     _open_store,
     _per_building_name,
@@ -236,6 +237,8 @@ class _LoadCurves:
         self._connection: Connection | None = None
         # The footers of a bulk folder, kept with the files' names and sizes they were read for.
         self._row_groups: dict[str, tuple[dict[str, int], list[RowGroup]]] = {}
+        # The buildings of the row groups of a bulk folder that have been looked at, by file and position.
+        self._bulk_ids: dict[str, dict[tuple[str, int], frozenset[int]]] = {}
         self._rows_per_building: dict[str, float] = {}
         self._follows_building_list: dict[str, bool] = {}
         self._per_building_samples: dict[str, FileLayout] = {}
@@ -549,7 +552,76 @@ class _LoadCurves:
         # The files changed, so what was learned from the old ones no longer holds.
         self._follows_building_list.pop(folder, None)
         self._rows_per_building.pop(folder, None)
+        self._bulk_ids.pop(folder, None)
         return row_groups
+
+    def _buildings_in_bulk(self, partition: _Partition, row_groups: Sequence[RowGroup] | None = None) -> set[int]:
+        """The buildings the bulk layout of a state and upgrade holds: all of them, or those of some row groups.
+
+        They are read from the `bldg_id` column alone, which is small because a building's
+        rows are next to each other. Each row group is read once, unless the files change.
+        """
+        if partition.bulk is None:
+            return set()
+        folder = partition.bulk
+        if row_groups is None:
+            bulk_files = self._bulk_files(partition)
+            row_groups = self._bulk_row_groups(folder, bulk_files) if bulk_files else []
+        known = self._bulk_ids.setdefault(folder, {})
+        to_read: dict[str, list[int]] = {}
+        for row_group in row_groups:
+            if (row_group.file, row_group.index) not in known:
+                to_read.setdefault(row_group.file, []).append(row_group.index)
+
+        def read(name: str) -> list[frozenset[int]]:
+            with self._store.open_parquet(_join(folder, name)) as bulk_file:
+                return [
+                    frozenset(
+                        bulk_file.read_row_group(index, columns=["bldg_id"]).column("bldg_id").unique().to_pylist()
+                    )
+                    for index in to_read[name]
+                ]
+
+        if to_read:
+            with ThreadPoolExecutor(min(len(to_read), self._store.io_threads)) as executor:
+                found = list(executor.map(read, to_read))
+            for name, buildings_of in zip(to_read, found, strict=True):
+                known.update(zip(((name, index) for index in to_read[name]), buildings_of, strict=True))
+        return set().union(*(known[row_group.file, row_group.index] for row_group in row_groups))
+
+    def _buildings_with_a_file(self, partition: _Partition) -> set[int]:
+        """The buildings of a state and upgrade that have a per-building file. Empty when there are no such files."""
+        if partition.per_building is None:
+            return set()
+        return _bldg_ids_with_a_file(self._store.files(partition.per_building), partition.upgrade)
+
+    def stored_buildings(self, partitions: Sequence[_Partition]) -> pl.DataFrame:
+        """The buildings stored for these states and upgrades, and the layouts that hold each. See `BuildStockRead.stored_buildings`."""
+        schema = {
+            "state": pl.String,
+            "upgrade": pl.Int64,
+            "bldg_id": pl.Int64,
+            "per_building": pl.Boolean,
+            "bulk": pl.Boolean,
+        }
+        if not partitions:
+            return pl.DataFrame(schema=schema)
+        # Listing a folder of per-building files in S3 takes a request per 1,000 files, one after the other.
+        with ThreadPoolExecutor(min(len(partitions), self._store.io_threads)) as executor:
+            with_a_file = list(executor.map(self._buildings_with_a_file, partitions))
+        frames = []
+        for partition, in_files in zip(partitions, with_a_file, strict=True):
+            in_bulk = self._buildings_in_bulk(partition)
+            frames.append(
+                pl.DataFrame({"bldg_id": sorted(in_files | in_bulk)}, schema={"bldg_id": pl.Int64}).select(
+                    pl.lit(partition.state).alias("state"),
+                    pl.lit(int(partition.upgrade), dtype=pl.Int64).alias("upgrade"),
+                    "bldg_id",
+                    pl.col("bldg_id").is_in(sorted(in_files)).alias("per_building"),
+                    pl.col("bldg_id").is_in(sorted(in_bulk)).alias("bulk"),
+                )
+            )
+        return pl.concat(frames, how="vertical")
 
     def _bulk_follows_building_list(self, partition: _Partition, stored: Sequence[RowGroup]) -> bool:
         """Whether this bulk folder stores buildings in the PUMA bsf's building list gives them.
@@ -562,9 +634,7 @@ class _LoadCurves:
         if folder not in self._follows_building_list:
             follows = self._building_list is not None and all(PUMA_COLUMN in rg.columns for rg in stored)
             if follows:
-                first, last = stored[0].file, stored[-1].file
-                last_index = sum(1 for row_group in stored if row_group.file == last) - 1
-                for name, index in {(first, 0), (last, last_index)}:
+                for name, index in {(stored[0].file, 0), (stored[-1].file, stored[-1].index)}:
                     with self._store.open_parquet(_join(folder, name)) as bulk_file:
                         rows = bulk_file.read_row_group(index, columns=["bldg_id", PUMA_COLUMN])
                     sample = cast(pl.DataFrame, pl.from_arrow(rows))
@@ -889,6 +959,50 @@ class BuildStockRead:
         lf = self._apply_filters(lf, upgrades, building_ids)
 
         return lf if columns is None else lf.select(list(columns))
+
+    def stored_buildings(
+        self,
+        file_type: FileType,
+        upgrades: str | Collection[str] | None = None,
+        building_ids: Collection[int] | None = None,
+    ) -> pl.DataFrame:
+        """The buildings that have load curves of one type stored, for each state and upgrade.
+
+        Use it to check what a read will return before reading, for example whether every
+        building of a list has a load curve at an upgrade. A building counts as stored when
+        either layout holds it, which is also when `read_parquets` returns it.
+
+        Args:
+            file_type: A load curve type that is stored per building: "load_curve_15min",
+                "load_curve_hourly", "load_curve_daily" or "load_curve_monthly".
+            upgrades: The upgrade or upgrades to look at. If None, every upgrade found on disk.
+            building_ids: Only report these buildings. If None, every building stored.
+                With `sample_n`, only the buildings that are both in this list and in the sample.
+
+        Returns:
+            One row for each state, upgrade and building stored, sorted by those three
+            columns. A building that is stored in neither layout has no row.
+
+            - `state` and `upgrade`: as `read_parquets` adds them to load curves.
+            - `bldg_id`: the building.
+            - `per_building`: whether the building has a per-building file, by the name bsf
+              gives it (`<building ID>-<upgrade>.parquet`).
+            - `bulk`: whether the bulk layout has rows for the building.
+
+        The per-building files are found by listing their folder, and the buildings of the
+        bulk layout by reading its `bldg_id` column, which is a small part of the files.
+        What was read from the bulk layout is kept, and read again only if its files change.
+        """
+        if file_type not in LOAD_CURVE_FILE_TYPES:
+            msg = f"stored_buildings is for load curves stored per building ({', '.join(LOAD_CURVE_FILE_TYPES)}), not {file_type}"
+            raise ValueError(msg)
+        partitions = self._load_curves.partitions(file_type, self.states)
+        selected_upgrades = self._validate_upgrades(file_type, upgrades, partitions)
+        stored = self._load_curves.stored_buildings([
+            partition for partition in partitions if partition.upgrade in selected_upgrades
+        ])
+        listed = self._listed_buildings(building_ids)
+        return stored if listed is None else stored.filter(pl.col("bldg_id").is_in(sorted(listed)))
 
     def _read_load_curves(
         self,
