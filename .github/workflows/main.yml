@@ -73,6 +73,9 @@ jobs:
 
   deploy-docs:
     needs: check-docs
+    # Publish only what is on main. A pull request still gets the strict
+    # build in check-docs, but must not replace the public site.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Check out
