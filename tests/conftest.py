@@ -1,5 +1,6 @@
 """Shared pytest fixtures for all test modules."""
 
+import contextlib
 import functools
 import io
 import logging
@@ -22,12 +23,22 @@ from buildstock_fetch.main import fetch_bldg_data, fetch_bldg_ids
 from buildstock_fetch.types import ReleaseKey
 
 
-@pytest.fixture(scope="module")
-def s3() -> Iterator[Any]:
-    """A fake S3 server. pyarrow, botocore and Polars are pointed at it through the environment."""
+@contextlib.contextmanager
+def fake_s3() -> Iterator[Any]:
+    """Run a fake S3 server and give a client for it.
+
+    pyarrow, botocore and Polars are pointed at the server through the environment, and cloudpathlib
+    through its default client. Both are put back when the server stops.
+    """
     moto_server = pytest.importorskip("moto.server", reason="the S3 tests need moto: install the 'test' extra")
     import botocore.session
+    from cloudpathlib import S3Client
 
+    # cloudpathlib keeps one default client for the whole process, and that client keeps the endpoint
+    # that was in the environment when it was made. A new server has a new port, so cloudpathlib gets
+    # a new default client for it, and the one from before is put back afterwards. Without this, the
+    # first fake server of a test run is the only one cloudpathlib ever talks to.
+    cloudpathlib_client_before = S3Client.get_default_client()
     logging.getLogger("werkzeug").setLevel(logging.WARNING)  # it logs every request otherwise
     server = moto_server.ThreadedMotoServer(port=0, verbose=False)
     server.start()
@@ -42,11 +53,20 @@ def s3() -> Iterator[Any]:
     environment.setenv("AWS_ALLOW_HTTP", "true")
     for name in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"):
         environment.delenv(name, raising=False)
+    S3Client().set_as_default_client()
     try:
         yield botocore.session.get_session().create_client("s3")
     finally:
+        cloudpathlib_client_before.set_as_default_client()
         environment.undo()
         server.stop()
+
+
+@pytest.fixture(scope="module")
+def s3() -> Iterator[Any]:
+    """A fake S3 server for the tests of one module, and a client for it."""
+    with fake_s3() as client:
+        yield client
 
 
 @pytest.fixture
