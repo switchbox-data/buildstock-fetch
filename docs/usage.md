@@ -461,6 +461,8 @@ A load curve file gets its name only when it is complete. It is written in a scr
 
 `bsf` does not put zeros or averages in place of a building it could not download. Each building stands for a few hundred homes, so whether to leave a missing building out, reweight the others or do something else is a choice for whoever does the analysis. The error log gives the list of buildings to decide about.
 
+`MixedUpgradeScenario` is the exception: it leaves out the buildings that lack a load curve at an upgrade it uses, and scales up the weights of the others. See [Buildings with incomplete load curves](mixed_upgrades.md#buildings-with-incomplete-load-curves).
+
 ### Missing buildings when reading
 
 When `BuildStockRead` reads load curves, it checks the error log. If the log lists buildings that the read covers (the same load curve type, state and upgrade, and in the building list or sample if there is one), it warns (`MissingBuildingsWarning`) and says how many:

@@ -228,13 +228,122 @@ If scenario data is missing, `MixedUpgradeScenario` will raise a `ScenarioDataNo
 
 Load curves can be stored one file per building, in the bulk layout, or both: see [Bulk layout for load curves](usage.md#bulk-layout-for-load-curves). The scenario reads either, and an upgrade or a building counts as stored when either layout holds it.
 
-A building can be missing at one upgrade only, for example when NREL has no load curve for it at that upgrade. Before reading, the scenario asks `BuildStockRead.stored_buildings` which buildings are stored at each upgrade. For each year and upgrade it logs a warning that says how many of the buildings on that upgrade have no load curve stored there, with some of their IDs:
+### Buildings with incomplete load curves
+
+A building can have a load curve at baseline and none at an upgrade, for example when NREL has no load curve for it at that upgrade, or when only part of a state was downloaded. If such a building stayed in the scenario, it would have rows in the years it is at baseline and none from the year it adopts the upgrade. The buildings would differ from year to year, so totals could not be compared across years, and the weights would still count the homes of a building whose load is missing.
+
+So a scenario leaves these buildings out of every year. It works as follows:
+
+- **A scenario is built for one load curve type.** `load_curve_type` sets it when the scenario is made: `"load_curve_15min"`, `"load_curve_hourly"`, `"load_curve_daily"` or `"load_curve_monthly"`. It is hourly unless you say otherwise.
+- **A building is in the scenario only if it has a load curve of that type stored at upgrade 0 and at every upgrade of the scenario.** The other buildings are incomplete, and are left out before upgrades are assigned. At that point nobody knows which upgrade a building will get, which is why it needs a load curve at all of them.
+- **Every read holds the same buildings.** The metadata, each load curve type, `materialized_scenario`, the CAIRO export and the saved files all come from the one set of buildings and the one assignment of upgrades. Asking for some years returns the same buildings as asking for all of them.
+- **The adoption shares are shares of the buildings that remain.** With `sample_n`, the sample is drawn first and the incomplete buildings are then taken out of it, so a scenario can hold fewer than `sample_n` buildings.
+- **When no building is incomplete, nothing changes.** With the same seed, the same buildings adopt in the same years as in earlier versions of `bsf`, and no weight is changed.
+
+Take 20 Rhode Island buildings and a scenario in which a quarter of them adopt upgrade 2 in year 0, half by year 1 and all by year 2. Building 373 has an hourly load curve at baseline and none at upgrade 2:
+
+```python
+mus = MixedUpgradeScenario(
+    data_path="./data",
+    scenario_name="example",
+    release="res_2024_amy2018_2",
+    states="RI",
+    random=42,
+    scenario={2: [0.25, 0.5, 1.0]},
+)
+hourly = mus.read_load_curve_hourly().collect()
+```
+
+The scenario holds 19 buildings in each of the three years, and 4, 9 and 19 of them are on upgrade 2. Had building 373 stayed in, it would have adopted the upgrade in year 1, with rows in year 0 and none in years 1 and 2.
+
+#### Weights
+
+Each building stands for a number of homes, its `weight` in the metadata. Leaving a building out would lose its homes, so `read_metadata` multiplies the `weight` of the buildings that remain by a factor. The metadata that `save_metadata_parquet` writes has the same weights.
+
+The factor is worked out for each state: the sum of `weight` over the state's sampled buildings, divided by the same sum over the ones that are in the scenario. A state that lost many buildings therefore does not change the weights of another state. In the example every building has a weight of 252.3, so the 20 buildings stand for 5,046 homes. The factor is 5,046 / 4,793.7 = 1.0526, each of the 19 buildings gets a weight of 265.58, and together they still stand for 5,046 homes.
+
+"Before" means the buildings that were sampled. `bsf` does not scale weights up for `sample_n`, here or anywhere else. If the metadata has no `weight` column, nothing is changed.
+
+`weight_factors` returns what was done in each state:
+
+```python
+mus.weight_factors()
+```
 
 ```
-load_curve_hourly: 1 of the 10 buildings on upgrade 2 in year_idx 1 have no load curve stored at that upgrade, so their rows are missing (example IDs: [373])
+┌───────┬───────────┬──────────┬────────────────┬───────────────┐
+│ state ┆ buildings ┆ left_out ┆ share_left_out ┆ weight_factor │
+╞═══════╪═══════════╪══════════╪════════════════╪═══════════════╡
+│ RI    ┆ 20        ┆ 1        ┆ 0.05           ┆ 1.052632      │
+└───────┴───────────┴──────────┴────────────────┴───────────────┘
 ```
 
-The rows of those buildings are missing from the result for the years they are on that upgrade.
+A large factor means that few buildings stand for the whole state. Check `share_left_out` before you rely on the results of a state that was downloaded in part.
+
+#### The warning
+
+The first time a scenario needs its buildings, it asks `BuildStockRead.stored_buildings` which ones are stored at each upgrade. If any is incomplete, it logs one warning for the scenario:
+
+```
+load_curve_hourly: 1 of the 20 buildings sampled for the scenario (5.0%) have no load curve stored at upgrade 0 or at an upgrade the scenario uses. They are left out of every year, so that each year holds the same buildings.
+  RI, upgrade 2: 1 building (example IDs: [373])
+In the metadata, the weights of the buildings that remain are multiplied by a factor for each state, so that they still add up to the homes the state's sampled buildings stood for: RI by 1.0526.
+To get the missing load curves, run the download again. Per-building files that are already there are left alone:
+  bsf --product resstock --release_year 2024 --weather_file amy2018 --release_version 2 --states "RI" --file_type load_curve_hourly --upgrade_id "2" --sample 0 --output_directory data
+A building that NREL has no load curve for stays left out after that.
+incomplete_buildings() lists them. To keep them in the scenario, with no rows in the years they have no load curve, pass load_curve_type=None.
+```
+
+The command downloads every building of the states and upgrades named, and skips the per-building files that are already in the folder: see [Running a download again](usage.md#running-a-download-again). Two cases need more care:
+
+- **The data is in S3.** `bsf` downloads to a disk, so the warning gives a second command that copies the files to the bucket.
+- **Only the bulk layout is stored.** A download does not look at the bulk layout, so the command would download every building again. Save the IDs from `incomplete_buildings()` in a file and add `--bldg_ids_file` to download those buildings alone. The scenario reads a building from whichever layout holds it.
+
+If no building of a state is complete, reweighting cannot make up for it, and the scenario raises `NoCompleteBuildingsError` with the same download command.
+
+#### Listing the incomplete buildings
+
+`incomplete_buildings` returns one row for each sampled building that is incomplete, with the upgrades at which it has no load curve:
+
+```python
+mus.incomplete_buildings()
+```
+
+```
+┌───────┬─────────┬──────────────────┐
+│ state ┆ bldg_id ┆ missing_upgrades │
+╞═══════╪═════════╪══════════════════╡
+│ RI    ┆ 373     ┆ [2]              │
+└───────┴─────────┴──────────────────┘
+```
+
+`mus.sampled_bldgs` holds the buildings that were sampled, and `mus.scenario_bldgs` the ones in the scenario.
+
+#### Other load curve types
+
+A scenario built for hourly load curves can still read the other types, and returns its own buildings for them. If the 15-minute load curves have gaps that the hourly ones don't, a read of 15-minute load curves lacks those buildings in the years they are on an upgrade they have no load curve at. For each such year and upgrade the scenario logs a warning with some of their IDs:
+
+```
+load_curve_15min: 1 of the 10 buildings on upgrade 2 in year_idx 1 have no load curve stored at that upgrade, so their rows are missing (example IDs: [373])
+```
+
+To check another type before reading it, pass it to `incomplete_buildings`, for example `mus.incomplete_buildings("load_curve_15min")`. To leave out the buildings that are incomplete for 15-minute load curves, build the scenario with `load_curve_type="load_curve_15min"`.
+
+#### What a building is checked against
+
+A building is checked against the upgrades at which its state has at least one load curve of the type stored. If a state has no load curves of the type at an upgrade, no building is left out for that upgrade. Reading that load curve type raises an error then, and the metadata and the CAIRO export still work for every building. The same holds when the scenario covers several states and an upgrade is stored for only some of them.
+
+With `sample_n`, only the sampled buildings are looked at.
+
+#### Keeping every building
+
+`load_curve_type=None` leaves no building out and changes no weight:
+
+```python
+mus = MixedUpgradeScenario(..., load_curve_type=None)
+```
+
+A building then has no rows in the years it is on an upgrade it has no load curve at, and the warning above is logged for each such year and upgrade.
 
 ## Performance Tips
 
