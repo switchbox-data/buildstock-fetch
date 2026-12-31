@@ -117,6 +117,8 @@ class RowGroup:
     bldg_id_max: int | None
     columns: Mapping[str, tuple[int, int]]
     """Where each column of this row group is in the file: the byte it starts at, and its compressed size."""
+    index: int = 0
+    """Its position among the row groups of its file, counted from 0."""
 
 
 @dataclass(frozen=True)
@@ -187,6 +189,7 @@ def row_group_stats(metadata: Any, file: str) -> list[RowGroup]:
                 bldg_id_min=bldg_id_min,
                 bldg_id_max=bldg_id_max,
                 columns=_column_positions(row_group, names),
+                index=index,
             )
         )
     return row_groups
