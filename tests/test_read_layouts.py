@@ -415,7 +415,7 @@ def test_upgrades_are_found_in_either_layout(both: Path, bldg_ids: list[int]) ->
 
     frame = bsr.read_load_curve_hourly().collect()
 
-    assert bsr._available_upgrades("load_curve_hourly") == frozenset({"0", "1", "2"})
+    assert bsr.stored_upgrades("load_curve_hourly")["upgrade"].to_list() == [0, 1, 2]
     assert [(choice.upgrade, choice.layout) for choice in bsr.last_layout_choices] == [
         ("0", "bulk"),
         ("1", "per_building"),
@@ -855,8 +855,6 @@ def test_stored_upgrades_of_each_state_in_either_layout(both: Path, bldg_ids: li
     assert stored.schema == {"state": pl.String, "upgrade": pl.Int64}
     assert stored.rows() == [("CT", 0), (STATE, 0), (STATE, 1), (STATE, 2)]
     assert reader(both).stored_upgrades("load_curve_hourly").rows() == [(STATE, 0), (STATE, 1), (STATE, 2)]
-    # A read needs an upgrade in every state, so only upgrade 0 can be read for the two states.
-    assert two_states._available_upgrades("load_curve_hourly") == frozenset({"0"})
     in_s3 = BuildStockRead(upload(s3, bucket, both), RELEASE, states=[STATE, "CT"])  # type: ignore[arg-type]
     assert in_s3.stored_upgrades("load_curve_hourly").equals(stored)
 
@@ -887,7 +885,6 @@ def test_stored_upgrades_of_a_file_type_with_one_layout_and_of_one_that_is_not_s
     bsr = BuildStockRead(tmp_path, RELEASE)
 
     assert bsr.stored_upgrades("load_curve_annual").rows() == [("CT", 0), (STATE, 0), (STATE, 2)]
-    assert bsr._available_upgrades("load_curve_annual") == frozenset({"0"})
     assert BuildStockRead(tmp_path, RELEASE, states=STATE).stored_upgrades("load_curve_annual").rows() == [
         (STATE, 0),
         (STATE, 2),
@@ -896,6 +893,120 @@ def test_stored_upgrades_of_a_file_type_with_one_layout_and_of_one_that_is_not_s
         nothing = bsr.stored_upgrades(file_type)  # type: ignore[arg-type]
         assert nothing.is_empty()
         assert nothing.schema == {"state": pl.String, "upgrade": pl.Int64}
+
+
+# --- An upgrade that only some states have ---
+
+
+def write_annual(release_dir: Path, ids: list[int], state: str, upgrade: str) -> None:
+    folder = release_dir / "load_curve_annual" / f"state={state}" / f"upgrade={upgrade}"
+    folder.mkdir(parents=True)
+    pl.DataFrame({"bldg_id": pl.Series(ids, dtype=pl.Int64)}).write_parquet(folder / "annual.parquet")
+
+
+@pytest.fixture(params=["metadata", "per_building", "bulk", "load_curve_annual"])
+def uneven(request: pytest.FixtureRequest, tmp_path: Path) -> tuple[Path, str]:
+    """One file type stored for Rhode Island at upgrades 0 and 2, and for Connecticut at upgrade 0 only.
+
+    Returns the data folder and the file type. The hourly load curves come twice: as
+    per-building files, and in the bulk layout alone.
+    """
+    release_dir = tmp_path / RELEASE
+    buildings = {STATE: sorted(puma_by_bldg_id(RELEASE, STATE))[:4], "CT": sorted(puma_by_bldg_id(RELEASE, "CT"))[:3]}
+    for state, upgrade in ((STATE, "00"), (STATE, "02"), ("CT", "00")):
+        write_metadata(release_dir, buildings[state], state=state, upgrade=upgrade)
+        if request.param in ("per_building", "bulk"):
+            write_per_building(release_dir, buildings[state], state=state, upgrade=upgrade)
+        elif request.param == "load_curve_annual":
+            write_annual(release_dir, buildings[state], state, upgrade)
+    if request.param == "bulk":
+        convert_load_curves(tmp_path, RELEASE, "bulk", **SMALL_SIZES)
+        shutil.rmtree(release_dir / "load_curve_hourly")
+    return tmp_path, "load_curve_hourly" if request.param in ("per_building", "bulk") else request.param
+
+
+def states_and_upgrades(frame: pl.LazyFrame) -> list[tuple[Any, ...]]:
+    """The states and upgrades a read returned rows for."""
+    return frame.select("state", "upgrade").unique().sort("state", "upgrade").collect().rows()
+
+
+@pytest.mark.parametrize("states", [[STATE, "CT"], None], ids=["states given", "no states given"])
+def test_upgrade_asked_for_has_to_be_stored_for_every_state(uneven: tuple[Path, str], states: list[str] | None) -> None:
+    """The rule is the same for metadata, for load curves in either layout and for annual load curves.
+
+    bsf 1.7.1 read the metadata of the states that had the upgrade and left the others
+    out, with no error. For load curves it raised an error that named no state.
+    """
+    data_path, file_type = uneven
+    bsr = BuildStockRead(data_path, RELEASE, states=states)  # type: ignore[arg-type]
+
+    with pytest.raises(UpgradeNotFoundError) as raised:
+        bsr.read_parquets(file_type, upgrades="2")  # type: ignore[arg-type]
+
+    assert raised.value.missing_upgrades == ("2",)
+    assert raised.value.states_without == {"2": ["CT"]}
+    assert list(raised.value.available_upgrades) == ["0"]
+    assert str(raised.value) == (
+        f"Upgrade 2 is not found on disk for release {RELEASE}. States without it: CT. "
+        "Upgrades stored for every state: ['0']. Please download the data using bsf first."
+    )
+    with pytest.raises(UpgradeNotFoundError) as several:
+        bsr.read_parquets(file_type, upgrades=["0", "2", "4"])  # type: ignore[arg-type]
+    assert str(several.value) == (
+        f"Upgrades ['2', '4'] are not found on disk for release {RELEASE}. "
+        "States without them: upgrade 2: CT; upgrade 4: CT, RI. "
+        "Upgrades stored for every state: ['0']. Please download the data using bsf first."
+    )
+    # The upgrade that both states have is read for both.
+    assert states_and_upgrades(bsr.read_parquets(file_type, upgrades="0")) == [("CT", 0), (STATE, 0)]  # type: ignore[arg-type]
+    # Rhode Island alone has upgrade 2.
+    only_ri = BuildStockRead(data_path, RELEASE, states=STATE)  # type: ignore[arg-type]
+    assert states_and_upgrades(only_ri.read_parquets(file_type, upgrades="2")) == [(STATE, 2)]  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("states", [[STATE, "CT"], None], ids=["states given", "no states given"])
+def test_with_no_upgrade_asked_for_everything_stored_is_read(
+    uneven: tuple[Path, str], states: list[str] | None
+) -> None:
+    """Each state comes with the upgrades it has.
+
+    bsf 1.7.1 read load curves at the upgrades that every state had, and so left out
+    Rhode Island's upgrade 2 without an error. It read all of the metadata.
+    """
+    data_path, file_type = uneven
+    bsr = BuildStockRead(data_path, RELEASE, states=states)  # type: ignore[arg-type]
+
+    everything = [("CT", 0), (STATE, 0), (STATE, 2)]
+    assert states_and_upgrades(bsr.read_parquets(file_type)) == everything  # type: ignore[arg-type]
+    assert bsr.stored_upgrades(file_type).rows() == everything  # type: ignore[arg-type]
+    if file_type == "load_curve_hourly":
+        stored = bsr.stored_buildings("load_curve_hourly")
+        assert stored.select("state", "upgrade").unique().sort("state", "upgrade").rows() == everything
+
+
+def test_state_given_to_the_reader_with_nothing_stored_lacks_the_upgrade(uneven: tuple[Path, str]) -> None:
+    """New York is asked for and has no files. A reader that is given no states reads the states that have files."""
+    data_path, file_type = uneven
+    bsr = BuildStockRead(data_path, RELEASE, states=[STATE, "NY"])  # type: ignore[arg-type]
+
+    with pytest.raises(UpgradeNotFoundError, match=r"Upgrade 0 is not found on disk .* States without it: NY\. "):
+        bsr.read_parquets(file_type, upgrades="0")  # type: ignore[arg-type]
+
+    assert states_and_upgrades(bsr.read_parquets(file_type)) == [(STATE, 0), (STATE, 2)]  # type: ignore[arg-type]
+
+
+def test_metadata_upgrade_is_stored_when_the_version_the_reader_reads_is(tmp_path: Path) -> None:
+    """Upgrade 2 has `metadata-sb.parquet` only. bsf 1.7.1 returned no rows for it to a reader of `metadata.parquet`."""
+    ids = sorted(puma_by_bldg_id(RELEASE, STATE))[:3]
+    write_metadata(tmp_path / RELEASE, ids)
+    write_metadata(tmp_path / RELEASE, ids, name="metadata-sb.parquet")
+    write_metadata(tmp_path / RELEASE, ids, upgrade="02", name="metadata-sb.parquet")
+
+    with pytest.raises(UpgradeNotFoundError, match="States without it: RI"):
+        BuildStockRead(tmp_path, RELEASE, states=STATE).read_metadata(upgrades="2")  # type: ignore[arg-type]
+
+    sb = BuildStockRead(tmp_path, RELEASE, states=STATE, metadata_variant="sb")  # type: ignore[arg-type]
+    assert states_and_upgrades(sb.read_metadata(upgrades="2")) == [(STATE, 2)]
 
 
 # --- Layouts that hold different buildings ---

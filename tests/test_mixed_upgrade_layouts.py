@@ -479,6 +479,27 @@ def test_state_with_buildings_and_no_load_curves_lacks_every_upgrade(
     assert not logged(caplog)
 
 
+def test_state_given_to_the_scenario_with_no_baseline_metadata_is_an_error(
+    tmp_path: Path, bldg_ids: list[int], ct_bldg_ids: list[int]
+) -> None:
+    """A state that the scenario is given has to have buildings to draw from. The error names the state."""
+    data_path = write_data(tmp_path / "data", bldg_ids, "per_building")
+
+    with pytest.raises(BaselineMetadataNotFoundError) as raised:
+        scenario(data_path, states=[STATE, OTHER_STATE])
+
+    assert raised.value.states == [OTHER_STATE]
+    assert str(raised.value) == (
+        "No baseline (upgrade 0) metadata found for CT. Please download baseline data using bsf."
+    )
+    # The same with a sample, and when the state has metadata at the upgrade only.
+    write_metadata(data_path / RELEASE, ct_bldg_ids, state=OTHER_STATE, upgrade=f"{UPGRADE:02d}")
+    with pytest.raises(BaselineMetadataNotFoundError, match="for CT"):
+        scenario(data_path, states=[STATE, OTHER_STATE], sample_n=5)
+    # With no states given, the scenario covers the states that have baseline metadata.
+    assert scenario(tmp_path / "data", states=None).sampled_bldgs == set(bldg_ids)
+
+
 def test_missing_data_error_lists_at_most_ten_states() -> None:
     states = ["AL", "AR", "AZ", "CA", "CO", "CT", "DE", "FL", "GA", "IA", "ID", "IL"]
 

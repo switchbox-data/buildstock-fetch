@@ -1,6 +1,6 @@
 import logging
 import warnings
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -124,28 +124,63 @@ class NoUpgradesFoundError(DataNotFoundError):
         return f"No upgrades found on disk for release {self.release.key}"
 
 
+def _listed_states(states: Sequence[str], at_most: int = 10) -> str:
+    """The states separated by commas, cut short when there are many."""
+    if len(states) <= at_most:
+        return ", ".join(states)
+    return f"{', '.join(states[:at_most])} and {len(states) - at_most} more"
+
+
+def _states_without_text(states_without: Mapping[UpgradeID, Sequence[str]]) -> str:
+    """The states that lack each upgrade, as an error message gives them: "upgrade 2: CT; upgrade 4: CT, RI"."""
+    return "; ".join(
+        f"upgrade {upgrade}: {_listed_states(states)}"
+        for upgrade, states in sorted(states_without.items(), key=lambda item: int(item[0]))
+        if states
+    )
+
+
 @final
 class UpgradeNotFoundError(DataNotFoundError):
+    """Raised when an upgrade that was asked for isn't stored for every state of the reader."""
+
     def __init__(
-        self, release: BuildstockRelease, available_upgrades: Collection[UpgradeID], *missing_upgrades: UpgradeID
+        self,
+        release: BuildstockRelease,
+        available_upgrades: Collection[UpgradeID],
+        *missing_upgrades: UpgradeID,
+        states_without: Mapping[UpgradeID, Collection[str]] | None = None,
     ) -> None:
+        """
+        Args:
+            release: The release that was read.
+            available_upgrades: The upgrades that are stored for every state of the reader.
+            missing_upgrades: The upgrades asked for that at least one state lacks.
+            states_without: For each missing upgrade, the states that lack it, if known.
+        """
         self.release = release
         self.available_upgrades = available_upgrades
         self.missing_upgrades = missing_upgrades
+        self.states_without = {upgrade: sorted(states) for upgrade, states in (states_without or {}).items()}
         super().__init__()
 
     @override
     def __str__(self) -> str:
-        if len(self.missing_upgrades) == 1:
-            return (
-                f"Upgrade {self.missing_upgrades[0]} is not found on disk for release {self.release.key}. "
-                f"Available upgrades on disk: {sorted(self.available_upgrades, key=int)}. "
-                f"Please download the data using bsf first."
+        one = len(self.missing_upgrades) == 1
+        if one:
+            message = f"Upgrade {self.missing_upgrades[0]} is not found on disk for release {self.release.key}. "
+        else:
+            message = (
+                f"Upgrades {sorted(self.missing_upgrades, key=int)} are not found on disk "
+                f"for release {self.release.key}. "
             )
+        if one and self.states_without.get(self.missing_upgrades[0]):
+            message += f"States without it: {_listed_states(self.states_without[self.missing_upgrades[0]])}. "
+        elif not one and (where := _states_without_text(self.states_without)):
+            message += f"States without them: {where}. "
         return (
-            f"Upgrades {sorted(self.missing_upgrades, key=int)} are not found on disk for release {self.release.key}. "
-            f"Available upgrades on disk: {sorted(self.available_upgrades, key=int)}. "
-            f"Please download the data using bsf first."
+            message + f"Upgrades stored for every state: {sorted(self.available_upgrades, key=int)}. "
+            "Please download the data using bsf first."
         )
 
 
@@ -1027,8 +1062,12 @@ class BuildStockRead:
 
         Args:
             file_type: The file type to read, such as "metadata" or "load_curve_hourly".
-            upgrades: The upgrade or upgrades to read. If None, every upgrade found on disk.
-                An empty list returns no rows, with the usual columns.
+            upgrades: The upgrade or upgrades to read. Each has to be stored for every
+                state of the reader: the `states` it was given, or with none given, the
+                states that have files of this type. If a state lacks one,
+                UpgradeNotFoundError names the state. If None, every upgrade found on
+                disk, for each state that has it. An empty list returns no rows, with
+                the usual columns.
             building_ids: Only return these buildings. If None, buildings are not filtered.
                 An empty list returns no rows, with the usual columns. With `sample_n`,
                 only the buildings that are both in this list and in the sample are returned.
@@ -1125,9 +1164,8 @@ class BuildStockRead:
         """The upgrades that have files of one type stored, for each state.
 
         Use it to check, state by state, that the upgrades you need are stored before you
-        read them. A read of load curves raises an error for an upgrade that one of the
-        reader's states lacks. A read of metadata returns the states that have the
-        upgrade and leaves the others out.
+        read them. A read raises UpgradeNotFoundError for an upgrade that one of the
+        reader's states lacks, whatever the file type.
 
         Args:
             file_type: Any file type, such as "metadata" or "load_curve_hourly".
@@ -1325,24 +1363,21 @@ class BuildStockRead:
                 upgrades_of.setdefault(state, set()).add(upgrade)
         return upgrades_of
 
-    def _available_upgrades(
-        self, file_type: FileType, partitions: Sequence[_Partition] | None = None
-    ) -> frozenset[UpgradeID]:
-        if file_type == "metadata":
-            # For metadata, an upgrade is available when any state has it.
-            return self.downloaded_metadata.filter(state=self.states, file_type=file_type).upgrades()
-
-        # Note: This is a little weird if multiple states. Only the upgrades available in
-        # every state that has files of this type are returned.
-        upgrades_of = self._upgrades_by_state(file_type, partitions)
-        return frozenset(set.intersection(*upgrades_of.values())) if upgrades_of else frozenset()
-
     def _validate_upgrades(
         self,
         file_type: FileType,
         upgrades: str | Collection[str] | None = None,
         partitions: Sequence[_Partition] | None = None,
     ) -> frozenset[UpgradeID]:
+        """The upgrades a read covers. The rule is the same for every file type.
+
+        An upgrade that is asked for has to be stored for every state of the reader: the
+        states it was given, or with none given, the states that have files of this type.
+        If a state lacks it, UpgradeNotFoundError names the state. A read of the other
+        states alone would leave that state out of the result without saying so.
+
+        With no upgrade asked for, every upgrade stored is covered, for each state that has it.
+        """
         if upgrades is None:
             upgrades = None
         elif isinstance(upgrades, str):
@@ -1359,15 +1394,23 @@ class BuildStockRead:
         if upgrades and (invalid_upgrades := [_ for _ in upgrades if _ not in self.release.upgrades]):
             raise InvalidUpgradeForRelease(self.release, *cast(tuple[UpgradeID, ...], tuple(invalid_upgrades)))
 
-        available_upgrades = self._available_upgrades(file_type, partitions)
-        if not available_upgrades:
+        upgrades_of = self._upgrades_by_state(file_type, partitions)
+        stored: frozenset[UpgradeID] = frozenset().union(*upgrades_of.values())
+        if not stored:
             raise NoUpgradesFoundError(self.release)
+        if not upgrades:
+            return stored
 
-        if upgrades and (missing_upgrades := [_ for _ in upgrades if _ not in available_upgrades]):
-            raise UpgradeNotFoundError(
-                self.release, available_upgrades, *cast(tuple[UpgradeID, ...], tuple(missing_upgrades))
-            )
-
-        if upgrades:
-            return frozenset(cast(Collection[UpgradeID], upgrades))
-        return frozenset(available_upgrades)
+        states = sorted(upgrades_of) if self.states is None else sorted(self.states)
+        asked = cast(list[UpgradeID], upgrades)
+        states_without = {
+            upgrade: lacking
+            for upgrade in asked
+            if (lacking := [state for state in states if upgrade not in upgrades_of.get(state, ())])
+        }
+        if states_without:
+            in_every_state = [
+                upgrade for upgrade in stored if all(upgrade in upgrades_of.get(state, ()) for state in states)
+            ]
+            raise UpgradeNotFoundError(self.release, in_every_state, *states_without, states_without=states_without)
+        return frozenset(asked)

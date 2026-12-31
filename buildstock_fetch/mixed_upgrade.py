@@ -8,7 +8,7 @@ upgrades over time.
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping
 from functools import cached_property
 from pathlib import Path
 from random import Random
@@ -23,7 +23,9 @@ from buildstock_fetch.read import (
     BuildStockRead,
     DataNotFoundError,
     _bldg_ids_in_metadata,
+    _listed_states,
     _metadata_filename,
+    _states_without_text,
 )
 from buildstock_fetch.releases import BuildstockRelease, BuildstockReleases
 from buildstock_fetch.scenarios import validate_scenario
@@ -55,13 +57,6 @@ def _resolve_path(path: Path | S3Path | str) -> Path | S3Path:
     return Path(cast(str, path))
 
 
-def _listed_states(states: Sequence[str], at_most: int = 10) -> str:
-    """The states separated by commas, cut short when there are many."""
-    if len(states) <= at_most:
-        return ", ".join(states)
-    return f"{', '.join(states[:at_most])} and {len(states) - at_most} more"
-
-
 @final
 class ScenarioDataNotFoundError(DataNotFoundError):
     """Raised when data for scenario upgrades is not found on disk."""
@@ -86,13 +81,8 @@ class ScenarioDataNotFoundError(DataNotFoundError):
     @override
     def __str__(self) -> str:
         message = f"Missing {self.file_type} data for upgrades: {sorted(self.missing_upgrades, key=int)}. "
-        where = [
-            f"upgrade {upgrade}: {_listed_states(states)}"
-            for upgrade, states in sorted(self.states_without.items(), key=lambda item: int(item[0]))
-            if states
-        ]
-        if where:
-            message += f"States without it: {'; '.join(where)}. "
+        if where := _states_without_text(self.states_without):
+            message += f"States without it: {where}. "
         return message + "Please download the required upgrades using bsf."
 
 
@@ -107,11 +97,20 @@ class ScenarioParameterRequiredError(ValueError):
 
 @final
 class BaselineMetadataNotFoundError(DataNotFoundError):
-    """Raised when baseline metadata is not found on disk."""
+    """Raised when baseline metadata is not found on disk, at all or for some states of the scenario."""
+
+    def __init__(self, states: Collection[str] = ()) -> None:
+        """
+        Args:
+            states: The states of the scenario that have no baseline metadata, when some states have it.
+        """
+        self.states = sorted(states)
+        super().__init__()
 
     @override
     def __str__(self) -> str:
-        return "No baseline (upgrade 0) metadata found. Please download baseline data using bsf."
+        where = f" for {_listed_states(self.states)}" if self.states else ""
+        return f"No baseline (upgrade 0) metadata found{where}. Please download baseline data using bsf."
 
 
 @final
@@ -319,6 +318,13 @@ class MixedUpgradeScenario:
         if not self.sampled_bldgs:
             raise NoBuildingsAvailableError()
 
+        # A state the scenario was given and that has no baseline metadata has no building
+        # in the scenario. The reads would name it later; saying so here is clearer.
+        if self.states is not None:
+            with_baseline = {state for state, upgrades in self._stored_upgrades("metadata").items() if 0 in upgrades}
+            if without_baseline := set(self.states) - with_baseline:
+                raise BaselineMetadataNotFoundError(without_baseline)
+
         num_upgrades = len(scenario)
         print(f"Sampled {len(self.sampled_bldgs)} buildings from baseline (upgrade 0)")
         print(f"Materialized {self.num_years} years of adoption across {num_upgrades} upgrades")
@@ -362,20 +368,20 @@ class MixedUpgradeScenario:
     def _states_without(self, file_type: FileType, upgrades_of: dict[str, set[int]]) -> dict[int, list[str]]:
         """For each needed upgrade that isn't stored for every state of the scenario, the states that lack it.
 
-        The states of the scenario are the ones that have files of this type, and for load
-        curves also the ones that have a building of the scenario: a state with buildings
-        and no load curves lacks every upgrade. (A building of the scenario is always in a
-        state that has metadata.) When nothing is stored at all, every needed upgrade is
-        returned with the states the scenario was given.
+        The states of the scenario are the ones it was given and the ones that have files
+        of this type, and for load curves also the ones that have a building of the
+        scenario: a state with buildings and no load curves lacks every upgrade. (A
+        building of the scenario is always in a state that has metadata.) When no state
+        was given and nothing is stored, every needed upgrade is returned with no state.
 
         Args:
             upgrades_of: What `_stored_upgrades` returned for this file type.
         """
-        states = set(upgrades_of)
+        states = set(upgrades_of) | set(self.states or [])
         if upgrades_of and file_type != "metadata":
             states |= set(self._pool["state"].unique())
         if not states:
-            return dict.fromkeys(self._needed_upgrades(), sorted(self.states or []))
+            return {uid: [] for uid in self._needed_upgrades()}
         without = {
             uid: sorted(state for state in states if uid not in upgrades_of.get(state, ()))
             for uid in self._needed_upgrades()

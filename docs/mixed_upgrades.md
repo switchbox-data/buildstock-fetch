@@ -249,6 +249,8 @@ Before a read, `MixedUpgradeScenario` checks that baseline and every upgrade of 
 Missing load_curve_hourly data for upgrades: ['2']. States without it: upgrade 2: CT. Please download the required upgrades using bsf.
 ```
 
+The states of the scenario are the ones you gave it, or with none given, the ones that have baseline metadata. A state you gave it that has no baseline metadata raises `BaselineMetadataNotFoundError`, which names the state, when the scenario is built.
+
 The check is made for the file type that is read, so a scenario can read its metadata while a state lacks load curves. A state that has buildings in the scenario and no load curves of the type at all lacks every upgrade. The error has the same information as attributes: `file_type`, `missing_upgrades` and `states_without`, which gives the states for each missing upgrade.
 
 Load curves can be stored one file per building, in the bulk layout, or both: see [Bulk layout for load curves](usage.md#bulk-layout-for-load-curves). The scenario reads either, and an upgrade or a building counts as stored when either layout holds it.
