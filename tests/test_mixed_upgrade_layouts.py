@@ -156,6 +156,11 @@ def weight_by_state(metadata: pl.DataFrame) -> dict[tuple[int, str], float]:
     return {(year, state): weight for year, state, weight in sums.iter_rows()}
 
 
+def logged(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """What bsf logged. Other libraries are left out: a download test that ran earlier can log a late asyncio error here."""
+    return [record for record in caplog.records if record.name.startswith("buildstock_fetch")]
+
+
 @pytest.fixture(scope="module")
 def bldg_ids() -> list[int]:
     return sorted(puma_by_bldg_id(RELEASE, STATE))[:BUILDINGS]
@@ -189,7 +194,7 @@ def test_scenario_reads_hourly_load_curves_stored_only_in_the_bulk_layout(
     assert dict(adopters.iter_rows()) == {0: 5, 1: 10, 2: 20}
     assert rows.group_by("year").agg(pl.col("bldg_id").n_unique())["bldg_id"].to_list() == [BUILDINGS] * 3
     assert rows.height == 3 * BUILDINGS * ROWS
-    assert not caplog.records
+    assert not logged(caplog)
 
 
 @pytest.mark.parametrize("in_s3", [False, True], ids=["on-disk", "in-s3"])
@@ -217,7 +222,7 @@ def test_with_no_load_curve_type_a_building_missing_at_its_upgrade_is_kept_and_r
         rows = mus.read_load_curve_hourly().select(COLUMNS).collect()
 
     # The building is on the upgrade in years 1 and 2, and is reported for each.
-    assert [record.getMessage() for record in caplog.records] == [
+    assert [record.getMessage() for record in logged(caplog)] == [
         f"load_curve_hourly: 1 of the {adopters} buildings on upgrade 2 in year_idx {year} have no load curve "
         f"stored at that upgrade, so their rows are missing (example IDs: [{missing}])"
         for year, adopters in ((1, 10), (2, 20))
@@ -248,7 +253,7 @@ def test_building_stored_in_one_layout_only_is_read_and_not_reported(
         rows = mus.read_load_curve_hourly().select(COLUMNS).collect().sort(COLUMNS)
 
     assert rows.equals(expected_rows(mus))
-    assert not caplog.records
+    assert not logged(caplog)
 
 
 # --- One read of each upgrade for all the years ---
@@ -441,8 +446,8 @@ def test_building_with_no_load_curve_at_the_upgrade_is_left_out_of_every_year_an
             " Per-building files that are already there are left alone:\n"
             f"  {BSF} {data_path}"
         )
-    assert [record.getMessage() for record in caplog.records] == [left_out_warning(missing, download)]
-    assert {record.levelno for record in caplog.records} == {logging.WARNING}
+    assert [record.getMessage() for record in logged(caplog)] == [left_out_warning(missing, download)]
+    assert {record.levelno for record in logged(caplog)} == {logging.WARNING}
 
 
 def test_with_nothing_missing_the_scenario_is_the_one_from_before_buildings_could_be_left_out(
@@ -475,7 +480,7 @@ def test_with_nothing_missing_the_scenario_is_the_one_from_before_buildings_coul
     assert dict(metadata.select("bldg_id", "weight").unique().iter_rows()) == weight_of
     assert mus.incomplete_buildings().is_empty()
     assert mus.weight_factors().rows() == [(STATE, 20, 0, 0.0, 1.0)]
-    assert not caplog.records
+    assert not logged(caplog)
 
 
 def test_weights_are_scaled_up_in_the_state_that_lost_buildings_and_in_no_other(
@@ -552,11 +557,11 @@ def test_warning_about_buildings_left_out_is_logged_once_for_a_scenario(
     with caplog.at_level(logging.WARNING, logger="buildstock_fetch"):
         mus = scenario(data_path)
         # Nothing is looked up when the scenario is made.
-        assert not caplog.records
+        assert not logged(caplog)
         assert mus.incomplete_buildings().rows() == [(STATE, missing, [UPGRADE])]
-        assert not caplog.records
+        assert not logged(caplog)
         assert len(mus.materialized_scenario[0]) == BUILDINGS - 1
-        assert len(caplog.records) == 1
+        assert len(logged(caplog)) == 1
         for year in range(3):
             mus.read_metadata(years=[year]).collect()
             mus.read_load_curve_hourly(years=[year]).collect()
@@ -564,7 +569,7 @@ def test_warning_about_buildings_left_out_is_logged_once_for_a_scenario(
         mus.export_scenario_to_cairo(tmp_path / "scenario.csv")
         mus.save_hourly_load_parquet(tmp_path / "saved")
 
-    assert len(caplog.records) == 1
+    assert len(logged(caplog)) == 1
     # The saved load curves are those of the 19 buildings, in every year.
     for year in range(3):
         saved = {path.name.split("-")[0] for path in (tmp_path / f"saved/mixed_upgrade/test/year={year}").iterdir()}
@@ -622,8 +627,8 @@ def test_incomplete_buildings_for_the_load_curve_type_of_the_scenario_and_for_an
         for year in range(3)
     }
     # Those gaps are reported year by year, as before.
-    assert caplog.records
-    assert all("have no load curve stored at that upgrade" in record.getMessage() for record in caplog.records)
+    assert logged(caplog)
+    assert all("have no load curve stored at that upgrade" in record.getMessage() for record in logged(caplog))
 
     # A scenario for 15-minute load curves leaves the three buildings out, and keeps the one with no hourly curve.
     assert scenario(data_path, load_curve_type="load_curve_15min").scenario_bldgs == set(bldg_ids) - {
@@ -690,7 +695,7 @@ def test_no_building_is_left_out_for_an_upgrade_that_has_no_load_curves(
             with pytest.raises(ScenarioDataNotFoundError, match="Missing load_curve_hourly data for upgrades"):
                 mus.read_load_curve_hourly()
 
-    assert not caplog.records
+    assert not logged(caplog)
 
 
 def test_no_building_is_left_out_for_an_upgrade_that_only_some_states_have_load_curves_at(
@@ -711,7 +716,7 @@ def test_no_building_is_left_out_for_an_upgrade_that_only_some_states_have_load_
     # The building with no load curve at baseline is left out. The one with none at the upgrade stays.
     assert mus.incomplete_buildings().rows() == [(STATE, no_baseline, [0])]
     assert buildings_by_year(metadata) == dict.fromkeys(range(3), set(bldg_ids + ct_bldg_ids) - {no_baseline})
-    assert len(caplog.records) == 1
+    assert len(logged(caplog)) == 1
     with pytest.raises(UpgradeNotFoundError, match="Upgrade 2 is not found on disk"):
         mus.read_load_curve_hourly()
 
@@ -746,7 +751,7 @@ def test_state_with_no_complete_building_is_an_error(
         " pass load_curve_type=None."
     )
     # The error says it all, so no warning is logged. The buildings can still be listed.
-    assert not caplog.records
+    assert not logged(caplog)
     incomplete = mus.incomplete_buildings()
     assert incomplete["state"].unique().to_list() == [STATE]
     assert incomplete.height == BUILDINGS
