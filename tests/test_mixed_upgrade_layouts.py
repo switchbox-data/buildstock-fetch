@@ -7,6 +7,9 @@ the S3 ones run against the fake S3 server of conftest.py.
 
 The second half of the file is about buildings that have a load curve at baseline and none
 at the upgrade: they are left out of the scenario before upgrades are assigned.
+
+The last tests are about which buildings a scenario holds when no sample is asked for: the
+ones in the baseline metadata of every state of the scenario.
 """
 
 import logging
@@ -20,6 +23,7 @@ import pytest
 
 from buildstock_fetch.bulk import convert_load_curves
 from buildstock_fetch.mixed_upgrade import (
+    BaselineMetadataNotFoundError,
     MixedUpgradeScenario,
     NoCompleteBuildingsError,
     ScenarioDataNotFoundError,
@@ -377,8 +381,7 @@ def test_weights_are_scaled_up_in_the_state_that_lost_buildings_and_in_no_other(
     weight_of = {bldg_id: 200.0 + index for index, bldg_id in enumerate(bldg_ids)}
     weight_of |= {bldg_id: 900.0 + index for index, bldg_id in enumerate(ct_bldg_ids)}
     add_weights(data_path, weight_of)
-    # sample_n is more than the 30 buildings, so every building of both states is in the sample.
-    both_states: dict[str, Any] = {"states": [STATE, OTHER_STATE], "sample_n": 100}
+    both_states: dict[str, Any] = {"states": [STATE, OTHER_STATE]}
     mus = scenario(data_path, **both_states)
 
     metadata = mus.read_metadata().collect()
@@ -593,7 +596,7 @@ def test_no_building_is_left_out_for_an_upgrade_that_only_some_states_have_load_
     (hourly / f"state={STATE}" / "upgrade=00" / f"{no_baseline}-0.parquet").unlink()
     write_data(data_path, ct_bldg_ids, "per_building", state=OTHER_STATE)
     shutil.rmtree(hourly / f"state={OTHER_STATE}" / f"upgrade={UPGRADE:02d}")
-    mus = scenario(data_path, states=[STATE, OTHER_STATE], sample_n=100)
+    mus = scenario(data_path, states=[STATE, OTHER_STATE])
 
     with caplog.at_level(logging.WARNING, logger="buildstock_fetch"):
         metadata = mus.read_metadata().collect()
@@ -616,7 +619,7 @@ def test_state_with_no_complete_building_is_an_error(
     baseline = data_path / RELEASE / "load_curve_hourly" / f"state={STATE}" / "upgrade=00"
     (baseline / f"{only_at_upgrade}-0.parquet").unlink()
     write_data(data_path, ct_bldg_ids, "per_building", state=OTHER_STATE)
-    both_states: dict[str, Any] = {"states": [STATE, OTHER_STATE], "sample_n": 100}
+    both_states: dict[str, Any] = {"states": [STATE, OTHER_STATE]}
     mus = scenario(data_path, **both_states)
 
     with caplog.at_level(logging.WARNING, logger="buildstock_fetch"):
@@ -643,3 +646,79 @@ def test_state_with_no_complete_building_is_an_error(
     assert incomplete.row(0) == (STATE, only_at_upgrade, [0])
     # With no load curve type, every building of both states is in the scenario.
     assert scenario(data_path, load_curve_type=None, **both_states).scenario_bldgs == set(bldg_ids + ct_bldg_ids)
+
+
+def write_two_states(data_path: Path, bldg_ids: list[int], ct_bldg_ids: list[int]) -> Path:
+    """Write the metadata of both states at both upgrades, and nothing else."""
+    for upgrade in ("00", f"{UPGRADE:02d}"):
+        write_metadata(data_path / RELEASE, bldg_ids, upgrade=upgrade)
+        write_metadata(data_path / RELEASE, ct_bldg_ids, state=OTHER_STATE, upgrade=upgrade)
+    return data_path
+
+
+def test_scenario_over_two_states_with_no_sample_holds_the_buildings_of_both(
+    tmp_path: Path, bldg_ids: list[int], ct_bldg_ids: list[int]
+) -> None:
+    """With no `sample_n`, the scenario read the baseline metadata of one state only (issue 224)."""
+    data_path = write_two_states(tmp_path / "data", bldg_ids, ct_bldg_ids)
+    everything = set(bldg_ids + ct_bldg_ids)
+
+    mus = scenario(data_path, states=[STATE, OTHER_STATE])
+    metadata = mus.read_metadata().collect()
+
+    assert mus.sampled_bldgs == everything
+    assert mus.scenario_bldgs == everything
+    assert set(metadata["state"].unique()) == {STATE, OTHER_STATE}
+    assert buildings_by_year(metadata) == dict.fromkeys(range(3), everything)
+    assert assignment(metadata) == mus.materialized_scenario
+    # A sample that is larger than the two states holds the same buildings.
+    assert scenario(data_path, states=[STATE, OTHER_STATE], sample_n=100).sampled_bldgs == everything
+    # With no states named, the scenario is over every state that is stored.
+    assert scenario(data_path, states=None).sampled_bldgs == everything
+    # A scenario over one of the two states holds that state's buildings only.
+    assert scenario(data_path).sampled_bldgs == set(bldg_ids)
+    assert scenario(data_path, states=OTHER_STATE).sampled_bldgs == set(ct_bldg_ids)
+
+
+def test_buildings_are_read_once_from_the_standard_metadata_when_a_state_has_both_versions(
+    tmp_path: Path, bldg_ids: list[int], ct_bldg_ids: list[int]
+) -> None:
+    """A state's folder can hold `metadata.parquet` and `metadata-sb.parquet`. The scenario reads the first.
+
+    Every read of the scenario is of `metadata.parquet`, so its buildings are the ones listed
+    there, also where the other version lists fewer of them.
+    """
+    alone = write_two_states(tmp_path / "alone", bldg_ids, ct_bldg_ids)
+    data_path = write_two_states(tmp_path / "data", bldg_ids, ct_bldg_ids)
+    # The other version lists the buildings in another order, and lacks one building of Rhode Island.
+    for upgrade in ("00", f"{UPGRADE:02d}"):
+        for state, ids in ((STATE, bldg_ids[:-1]), (OTHER_STATE, ct_bldg_ids)):
+            write_metadata(data_path / RELEASE, ids[::-1], state=state, upgrade=upgrade, name="metadata-sb.parquet")
+    folder = data_path / RELEASE / "metadata" / f"state={STATE}" / "upgrade=00"
+    assert sorted(path.name for path in folder.iterdir()) == ["metadata-sb.parquet", "metadata.parquet"]
+
+    for states in (STATE, OTHER_STATE, [STATE, OTHER_STATE]):
+        mus = scenario(data_path, states=states)
+        metadata = mus.read_metadata().collect()
+
+        expected = set(mus.baseline_reader.read_metadata(upgrades="0").collect()["bldg_id"])
+        assert len(expected) == {STATE: 20, OTHER_STATE: 10}.get(str(states), 30)
+        assert mus.sampled_bldgs == expected
+        # The same buildings adopt in the same years as with the standard version alone.
+        only_standard = scenario(alone, states=states).materialized_scenario
+        assert mus.materialized_scenario == only_standard
+        assert list(mus.materialized_scenario[0]) == list(only_standard[0])
+        # Every building has one row for each year.
+        assert metadata.height == 3 * len(expected)
+        assert buildings_by_year(metadata) == dict.fromkeys(range(3), expected)
+        # A sample that is larger than the states holds the same buildings.
+        assert scenario(data_path, states=states, sample_n=100).sampled_bldgs == expected
+
+
+def test_scenario_with_no_standard_baseline_metadata_is_an_error(tmp_path: Path, bldg_ids: list[int]) -> None:
+    """The scenario reads `metadata.parquet`, so the other version alone is not enough to build one."""
+    for upgrade in ("00", f"{UPGRADE:02d}"):
+        write_metadata(tmp_path / RELEASE, bldg_ids, upgrade=upgrade, name="metadata-sb.parquet")
+
+    with pytest.raises(BaselineMetadataNotFoundError):
+        scenario(tmp_path)

@@ -19,7 +19,14 @@ from typing_extensions import final, override
 
 from buildstock_fetch.bulk import BULK_FOLDER_SUFFIX, LOAD_CURVE_FILE_TYPES
 from buildstock_fetch.explore import DownloadedData, filter_downloads
-from buildstock_fetch.read import BuildStockRead, DataNotFoundError, NoUpgradesFoundError, UpgradeNotFoundError
+from buildstock_fetch.read import (
+    BuildStockRead,
+    DataNotFoundError,
+    NoUpgradesFoundError,
+    UpgradeNotFoundError,
+    _bldg_ids_in_metadata,
+    _metadata_filename,
+)
 from buildstock_fetch.releases import BuildstockRelease, BuildstockReleases
 from buildstock_fetch.scenarios import validate_scenario
 from buildstock_fetch.types import (
@@ -175,7 +182,8 @@ class MixedUpgradeScenario:
         release: A BuildstockRelease or release key string specifying the release.
         states: Optional state code or list of state codes to filter data.
             If None, auto-detects states present on disk.
-        sample_n: Optional number of buildings to sample from baseline.
+        sample_n: Optional number of buildings to sample from baseline. If None, the scenario
+            starts from every building in the baseline metadata (`metadata.parquet`) of its states.
         random: Optional Random instance or seed for reproducible sampling and allocation.
         scenario: Dict mapping upgrade IDs to adoption fractions per year.
             Example: {4: [0.06, 0.18, 0.30], 8: [0.04, 0.12, 0.20]}
@@ -273,14 +281,18 @@ class MixedUpgradeScenario:
         if sampled is not None:
             self.sampled_bldgs: frozenset[int] = sampled
         else:
-            # No sampling: fall back to full baseline bldg_id list.
-            metadata_files = self.downloaded_metadata.filter(suffix=".parquet", upgrade=normalize_upgrade_id("0"))
+            # No sampling: every building in the baseline metadata of every state of the scenario.
+            # A state's folder can hold two versions of the metadata. The buildings are taken from
+            # the version that the scenario reads, so that each of them has metadata.
+            metadata_filename = _metadata_filename(self.baseline_reader.metadata_variant)
+            metadata_files = [
+                file
+                for file in self.downloaded_metadata.filter(suffix=".parquet", upgrade=normalize_upgrade_id("0"))
+                if file.filename == metadata_filename
+            ]
             if not metadata_files:
                 raise BaselineMetadataNotFoundError()
-            first_file = min(metadata_files, key=lambda x: x.file_path)
-            df = pl.scan_parquet(str(first_file.file_path)).select("bldg_id").collect()
-            all_bldg_ids = df["bldg_id"].unique().to_list()
-            self.sampled_bldgs = frozenset(all_bldg_ids)
+            self.sampled_bldgs = frozenset(_bldg_ids_in_metadata(metadata_files))
 
         if not self.sampled_bldgs:
             raise NoBuildingsAvailableError()
